@@ -1,4 +1,4 @@
-import { Platform } from 'react-native';
+import { NativeModules, Platform } from 'react-native';
 import * as Notifications from 'expo-notifications';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { DEFAULT_PREFS, NotificationPrefs, isQuietTime, isQuietNow } from './notificationPrefs';
@@ -24,12 +24,9 @@ const EXPIRY_NOTIFY_DAYS = [30, 7, 1, 0, -1];
 /** "Every other day" reminders are scheduled this far ahead and re-synced on each app start.
  *  Kept short because iOS only allows 64 pending notifications per app. */
 const ALTERNATE_DAY_HORIZON = 14;
-/** If a dose isn't marked as taken, nudge every FOLLOW_UP_INTERVAL_MIN minutes,
- *  FOLLOW_UP_COUNT times (stopping early at that medicine's next dose time). */
 export const FOLLOW_UP_INTERVAL_MIN = 5;
-// 1 hour of reminders. iOS only keeps 64 pending notifications per app, so
-// iPhones get 30 minutes (6) to leave room for dose and expiry reminders.
-export const FOLLOW_UP_COUNT = Platform.OS === 'ios' ? 6 : 12;
+const alarms = Platform.OS === 'android' ? NativeModules.MediFillAlarms : undefined;
+export const openAlarmSettings = () => alarms?.settings();
 
 /** Key for a dose in the taken-doses record: "<medicineId>|<HH:MM>". */
 export const doseKey = (medicineId: string, time: string) => `${medicineId}|${time}`;
@@ -43,7 +40,7 @@ export function formatTime12(time: string): string {
 
 /**
  * The follow-up times for one dose on one day: every 5 min after the dose
- * time, FOLLOW_UP_COUNT times, but never at or after the same medicine's next
+ * time, never at or after the same medicine's next
  * dose time that day (that dose gets its own reminder).
  */
 export function followUpTimesFor(day: Date, time: string, allTimesOfMed: string[]): Date[] {
@@ -57,9 +54,9 @@ export function followUpTimesFor(day: Date, time: string, allTimesOfMed: string[
     .map(x => x.hour * 60 + x.minute)
     .filter(m => m > t.hour * 60 + t.minute)
     .sort((a, b) => a - b);
-  const nextDoseMin = later.length ? later[0] : Infinity;
+  const nextDoseMin = later.length ? later[0] : 1440;
   const out: Date[] = [];
-  for (let k = 1; k <= FOLLOW_UP_COUNT; k++) {
+  for (let k = 1; k < 288; k++) {
     const at = new Date(due.getTime() + k * FOLLOW_UP_INTERVAL_MIN * 60000);
     const atMin = t.hour * 60 + t.minute + k * FOLLOW_UP_INTERVAL_MIN;
     if (atMin >= nextDoseMin) break;
@@ -206,6 +203,7 @@ export function clearMedicineNotifications(uid?: string) {
   syncQueue = syncQueue.then(async () => {
     const ownerKey = 'reminderAccount';
     if (uid && await AsyncStorage.getItem(ownerKey) === uid) return;
+    alarms?.clear();
     await Notifications.cancelAllScheduledNotificationsAsync();
     await Notifications.dismissAllNotificationsAsync();
     if (uid) await AsyncStorage.setItem(ownerKey, uid);
@@ -240,6 +238,39 @@ function channelFor(quiet: boolean) {
   return { channelId: quiet ? ANDROID_QUIET_CHANNEL_ID : ANDROID_CHANNEL_ID };
 }
 
+function dayNumber(date: Date) {
+  return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86400000;
+}
+
+function minuteOfDay(time: string) {
+  const clock = parseTime(time);
+  return clock ? clock.hour * 60 + clock.minute : -1;
+}
+
+export function alarmPlan(meds: ReminderMedicine[], taken: Record<string, string>, prefs: NotificationPrefs, now = new Date()) {
+  const slots = meds.flatMap(med => {
+    const cadence = cadenceOf(med.frequency);
+    if (cadence === 'none' || !isActiveMedicine(med)) return [];
+    const times = [...new Set(med.timeToTake)].filter(t => minuteOfDay(t) >= 0)
+      .sort((a, b) => minuteOfDay(a) - minuteOfDay(b));
+    return times.map((time, i) => {
+      const follow = followUpMessage(med, time);
+      return {
+        id: doseKey(med.id, time), start: minuteOfDay(time),
+        end: times[i + 1] ? minuteOfDay(times[i + 1]) : 1440,
+        days: cadence === 'daily' ? 1 : cadence === 'weekly' ? 7 : 2,
+        anchor: dayNumber(med.createdAt ? new Date(med.createdAt) : now),
+        expiry: dayNumber(new Date(med.expiryDate)),
+        title: 'Medicine Reminder', body: 'Time to take ' + med.name + ' (' + med.dosage + ')',
+        followTitle: follow.title, followBody: follow.body,
+      };
+    });
+  });
+  return { slots, taken, date: dayNumber(now),
+    quietStart: prefs.dndEnabled ? minuteOfDay(prefs.dndStart) : 0,
+    quietEnd: prefs.dndEnabled ? minuteOfDay(prefs.dndEnd) : 0 };
+}
+
 async function doSync(
   profileId: string,
   medicines: ReminderMedicine[],
@@ -263,11 +294,15 @@ async function doSync(
     ? medicines.filter(m => m.timeToTake?.length && isActiveMedicine(m))
     : [];
   const expiryMeds = prefs.expiryAlerts ? medicines.filter(m => m.currentQuantity > 0) : [];
+  if (alarms) {
+    await ensureAndroidChannels();
+    alarms.update(profileId, JSON.stringify(alarmPlan(doseMeds, takenToday, prefs)));
+  }
   if (doseMeds.length === 0 && expiryMeds.length === 0) return;
   if (!(await requestNotificationPermissions())) return;
 
   // ── Dose reminders ──
-  for (const med of doseMeds) {
+  for (const med of alarms ? [] : doseMeds) {
     const cadence = cadenceOf(med.frequency);
     if (cadence === 'none') continue;
 
@@ -321,7 +356,7 @@ async function doSync(
   // already marked taken. Marking a dose taken re-runs this sync, which cancels
   // them. Only one occurrence ahead, to stay inside iOS's 64-notification limit;
   // later days are scheduled on the next app start.
-  for (const med of doseMeds) {
+  for (const med of alarms ? [] : doseMeds) {
     if (cadenceOf(med.frequency) === 'none') continue;
     const times = med.timeToTake ?? [];
     for (const time of times) {
@@ -334,7 +369,7 @@ async function doSync(
         const upcoming = followUpTimesFor(day, time, times).filter(d => d.getTime() > Date.now());
         if (upcoming.length === 0) continue;
         const { title, body } = followUpMessage(med, time);
-        for (const at of upcoming) {
+        for (const at of upcoming.slice(0, Platform.OS === 'ios' ? 6 : 12)) {
           const hhmm = `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
           const quiet = isQuietTime(hhmm, prefs);
           await Notifications.scheduleNotificationAsync({

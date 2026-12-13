@@ -3,6 +3,7 @@ import {
   View,
   Text,
   StyleSheet,
+  Pressable,
   TouchableOpacity,
   Alert,
   TextInput,
@@ -61,7 +62,7 @@ interface MedicineCardProps {
 }
 
 const MedicineCard: React.FC<MedicineCardProps> = ({ medicine }) => {
-  const { deleteMedicine, updateMedicine, medicines } = useMedicineContext();
+  const { showMedicineInfo, deleteMedicine, updateMedicine, medicines } = useMedicineContext();
   const [isEditing, setIsEditing] = useState(false);
 
   // Full edit state — all fields
@@ -182,7 +183,7 @@ const MedicineCard: React.FC<MedicineCardProps> = ({ medicine }) => {
       exiting={SlideOutLeft.duration(300)}
       layout={Layout.springify()}
     >
-      <View style={[styles.card, isExpired && styles.cardExpired]}>
+      <Pressable onPress={() => showMedicineInfo(medicine)} accessibilityRole="button" accessibilityLabel={medicine.name + ", show medicine details"} style={[styles.card, isExpired && styles.cardExpired]}>
 
         {/* ── Card header ── */}
         <View style={styles.header}>
@@ -284,7 +285,7 @@ const MedicineCard: React.FC<MedicineCardProps> = ({ medicine }) => {
             )}
           </View>
         )}
-      </View>
+      </Pressable>
 
       {/* ══════════════════════════════════════════════════════════════════════
           FULL EDIT MODAL

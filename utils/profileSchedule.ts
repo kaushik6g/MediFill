@@ -10,6 +10,7 @@ export function selectProfile<T extends { id: string; isActive: boolean }>(users
 
 export function doseIsDue(day: Date, time: string, now = new Date()) {
   if (!/^(?:[01]?\d|2[0-3]):[0-5]\d$/.test(time)) return false;
+  if (day.toDateString() !== now.toDateString()) return false;
   const [hour, minute] = time.split(':').map(Number);
   const slot = new Date(day);
   slot.setHours(hour, minute, 0, 0);

@@ -11,7 +11,9 @@ import {
   Modal,
   Switch,
   ActivityIndicator,
+  Platform,
 } from 'react-native';
+import { openAlarmSettings } from '../../services/notificationService';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import Animated, { FadeIn, FadeInDown, FadeInRight } from 'react-native-reanimated';
 import {
@@ -263,6 +265,11 @@ export default function ProfileScreen() {
           value={prefs.doseReminders}
           onChange={v => updateNotificationPrefs({ doseReminders: v })}
         />
+        {Platform.OS === 'android' && Number(Platform.Version) >= 31 && (
+          <TouchableOpacity onPress={openAlarmSettings} style={{ paddingVertical: 14 }}>
+            <Text style={{ color: Colors.primary, fontWeight: '600' }}>Allow precise reminders in Alarms &amp; reminders</Text>
+          </TouchableOpacity>
+        )}
         <ToggleRow
           icon={<Bell size={16} color={Colors.warning} />}
           iconBg={Colors.warningLight}

@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
+import { AppState, Platform } from 'react-native';
 import { Session, User, AuthError } from '@supabase/supabase-js';
 import { supabase } from '../config/supabase';
 
@@ -90,12 +91,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
 
   // ── Listen to auth state ──────────────────────────────────────────────────
   useEffect(() => {
-    // Get current session on mount
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      handleSession(session);
-    });
-
-    // Subscribe to auth state changes
+    // Supabase emits INITIAL_SESSION after restoring the session from storage.
+    const refresh = (state: string) => {
+      if (state === 'active') supabase.auth.startAutoRefresh();
+      else supabase.auth.stopAutoRefresh();
+    };
+    const lifecycle = Platform.OS === 'web' ? null : AppState.addEventListener('change', refresh);
     const { data: listener } = supabase.auth.onAuthStateChange(
       (_event, session) => {
         handleSession(session);
@@ -103,6 +104,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
     );
 
     return () => {
+      lifecycle?.remove();
       listener.subscription.unsubscribe();
     };
   }, []);
@@ -174,7 +176,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
   };
 
   const signOut = async (): Promise<void> => {
-    await supabase.auth.signOut();
+    const { error } = await supabase.auth.signOut({ scope: 'local' });
+    if (error) throw error;
     setUser(null);
     setProfile(null);
   };
