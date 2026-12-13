@@ -115,6 +115,8 @@ export default function AddMedicineScreen() {
     ocrExpiry?: string;
     ocrQuantity?: string;
     ocrRawText?: string;
+    scanId?: string;
+    ocrNotes?: string;
   }>();
 
   const [name, setName] = useState('');
@@ -171,9 +173,23 @@ export default function AddMedicineScreen() {
     if (!currentEdited) setCurrentQuantity(v);
   };
 
-  // ── Apply OCR params (unchanged) ──────────────────────────────────────────
+  // ── Apply reviewed fields ──────────────────────────────────────────
   useEffect(() => {
-    // Scanned values can be wrong, so show their validation straight away.
+    if (params.scanId) {
+      // Never combine blank fields on a new scan with a previous medicine.
+      setName(params.ocrName ?? '');
+      setDosage(params.ocrDosage ?? '');
+      setTotalQuantity(params.ocrQuantity ?? '');
+      setCurrentQuantity(params.ocrQuantity ?? '');
+      setCurrentEdited(false);
+      setExpiryDate(params.ocrExpiry ? parseLocalDate(params.ocrExpiry) : null);
+      setNotes(params.ocrNotes ?? '');
+      setFrequency('');
+      setTimesToTake(['08:00']);
+      setTouched({ name: true, dosage: true, totalQuantity: true, currentQuantity: true, expiry: true, frequency: false });
+      setSubmitted(false);
+      return;
+    }
     if (params.ocrName) { setName(params.ocrName); touch('name'); }
     if (params.ocrDosage) { setDosage(params.ocrDosage); touch('dosage'); }
     if (params.ocrQuantity) {
@@ -188,7 +204,7 @@ export default function AddMedicineScreen() {
     if (params.ocrRawText) {
       setNotes(`Scanned text:\n${params.ocrRawText}`);
     }
-  }, [params.ocrName, params.ocrDosage, params.ocrQuantity, params.ocrExpiry]);
+  }, [params.scanId, params.ocrNotes, params.ocrName, params.ocrDosage, params.ocrQuantity, params.ocrExpiry]);
 
   // ── Scan / image handlers (unchanged) ─────────────────────────────────────
   const handleScanMedicine = () => router.push('/camera');
@@ -303,7 +319,7 @@ export default function AddMedicineScreen() {
                 </View>
                 <View>
                   <Text style={styles.scanTitle}>Scan Medicine Label</Text>
-                  <Text style={styles.scanSub}>Auto-fill details with your camera</Text>
+                  <Text style={styles.scanSub}>{Platform.OS === 'android' ? 'Offline · English labels and numbers' : 'Auto-fill details with your camera'}</Text>
                 </View>
               </View>
               <View style={styles.scanArrow}>

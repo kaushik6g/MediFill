@@ -29,7 +29,7 @@ It helps you manage medicines, get reminded at the right time, track stock, catc
 ## ✨ Features
 
 ### 💊 Medicine management
-- Add medicines manually or **scan the label with the camera (OCR)** — live camera, phone camera app or gallery upload
+- On Android, open **Add → Scan Medicine Label** to photograph one printed English label or choose a gallery image. The APK includes ML Kit and works offline for recognition. Compare the editable suggestions with the package before applying them. Only reviewed details go to the Add form. Choose frequency and times yourself. Expo Go lacks the native scanner.
 - Input checks as you type: medicine name, whole-number quantities, current ≤ total, duplicate detection, future expiry date
 - Edit or delete any medicine; visual stock bar
 
@@ -70,7 +70,7 @@ It helps you manage medicines, get reminded at the right time, track stock, catc
 | Auth | Firebase Authentication |
 | Storage | AsyncStorage on the device (per profile) |
 | Notifications | `expo-notifications` (phone), Web Notifications + service worker (browser) |
-| Camera / OCR | `expo-camera`, `expo-image-picker`, Google Cloud Vision |
+| Camera / OCR | `expo-camera`, `expo-image-picker`, bundled Google ML Kit on Android, Google Cloud Vision on other platforms |
 
 ---
 

@@ -15,6 +15,7 @@ import * as ImagePicker from 'expo-image-picker';
 import { X, Zap, ImageIcon, RotateCcw, Camera as CameraIcon } from 'lucide-react-native';
 import { router } from 'expo-router';
 import { Colors, Spacing, FontSize, BorderRadius, Shadow } from '../constants/theme';
+import LabelReview from '../components/LabelReview';
 import { recognizeText } from '../services/ocrService';
 
 // OCR result type
@@ -236,15 +237,21 @@ ${message}`);
   }
 }
 
-async function processImage(uri: string, retry: () => void) {
+async function processImage(uri: string, retry: () => void, review?: (text: string) => void) {
   try {
     let recognizedText = '';
 
     try {
-      // Use Google Cloud Vision API — works everywhere (Expo Go, web, native builds)
+      // Android uses the bundled on-device model via Metro platform resolution.
       recognizedText = await recognizeText(uri);
     } catch (ocrError: any) {
-      console.warn('Cloud Vision OCR failed:', ocrError.message || ocrError);
+      if (Platform.OS === 'android') {
+        showAlert('Scan unavailable', 'Try a sharper photo of a printed English label or enter the details manually.', [
+          { text: 'Try Again', onPress: retry },
+          { text: 'Enter Manually', onPress: () => router.back() },
+        ]);
+        return;
+      }
       const msg = ocrError.message?.includes('not enabled')
         ? ocrError.message
         : 'OCR could not process this image. Make sure Cloud Vision API is enabled for your Firebase project.';
@@ -256,6 +263,7 @@ async function processImage(uri: string, retry: () => void) {
     }
 
     if (recognizedText) {
+      if (Platform.OS === 'android' && review) return review(recognizedText);
       const parsed = parseOCRText(recognizedText);
       router.navigate({
         pathname: '/(tabs)/add',
@@ -291,6 +299,8 @@ function LiveCameraScreen({ onUseFallback }: { onUseFallback: () => void }) {
   const [permission, requestPermission] = useCameraPermissions();
   const [capturedImage, setCapturedImage] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
+  const [scanText, setScanText] = useState('');
+  const [torch, setTorch] = useState(false);
   const cameraRef = useRef<CameraView>(null);
 
   const hasPermission = permission?.granted ?? null;
@@ -309,7 +319,7 @@ function LiveCameraScreen({ onUseFallback }: { onUseFallback: () => void }) {
         return;
       }
       setCapturedImage(photo.uri);
-      await processImage(photo.uri, () => setCapturedImage(null));
+      await processImage(photo.uri, () => setCapturedImage(null), setScanText);
     } catch (error) {
       console.error('Error capturing image:', error);
       showAlert('Error', 'Failed to capture image. Please try again.', [{ text: 'OK' }]);
@@ -328,7 +338,7 @@ function LiveCameraScreen({ onUseFallback }: { onUseFallback: () => void }) {
       if (!result.canceled && result.assets[0]) {
         setIsProcessing(true);
         setCapturedImage(result.assets[0].uri);
-        await processImage(result.assets[0].uri, () => setCapturedImage(null));
+        await processImage(result.assets[0].uri, () => setCapturedImage(null), setScanText);
       }
     } catch (error) {
       console.error('Error picking image:', error);
@@ -337,6 +347,11 @@ function LiveCameraScreen({ onUseFallback }: { onUseFallback: () => void }) {
       setIsProcessing(false);
     }
   };
+
+  if (capturedImage && scanText) {
+    return <LabelReview uri={capturedImage} text={scanText}
+      retry={() => { setScanText(''); setCapturedImage(null); }} />;
+  }
 
   // Permission not yet loaded
   if (hasPermission === null) {
@@ -362,6 +377,12 @@ function LiveCameraScreen({ onUseFallback }: { onUseFallback: () => void }) {
           >
             <Text style={styles.permissionButtonText}>Grant Permission</Text>
           </TouchableOpacity>
+          {Platform.OS === 'android' && (
+            <TouchableOpacity style={styles.outlineButton} disabled={isProcessing} onPress={handlePickImage}>
+              {isProcessing ? <ActivityIndicator color={Colors.primary} /> : <ImageIcon size={20} color={Colors.primary} />}
+              <Text style={styles.secondaryButtonText}> Choose a label photo</Text>
+            </TouchableOpacity>
+          )}
           {Platform.OS === 'web' && (
             // If the browser has blocked the camera for this site, the prompt
             // won't reappear — let the user use the phone's camera app instead.
@@ -412,7 +433,7 @@ function LiveCameraScreen({ onUseFallback }: { onUseFallback: () => void }) {
   // Native camera view
   return (
     <SafeAreaView style={styles.container}>
-      <CameraView ref={cameraRef} style={styles.camera} facing="back">
+      <CameraView ref={cameraRef} style={styles.camera} facing="back" enableTorch={torch}>
         {/* Top bar */}
         <View style={styles.cameraTopBar}>
           <TouchableOpacity onPress={() => router.back()} style={styles.cameraCloseButton}>
@@ -429,7 +450,7 @@ function LiveCameraScreen({ onUseFallback }: { onUseFallback: () => void }) {
             <View style={[styles.scanCorner, styles.bottomRight]} />
           </View>
           <Text style={styles.scanHint}>
-            Align the medicine label within the frame
+            {Platform.OS === 'android' ? 'Frame one printed English label. Avoid glare.' : 'Align the medicine label within the frame'}
           </Text>
         </View>
 
@@ -451,7 +472,7 @@ function LiveCameraScreen({ onUseFallback }: { onUseFallback: () => void }) {
             )}
           </TouchableOpacity>
 
-          <TouchableOpacity style={styles.flashButton}>
+          <TouchableOpacity style={styles.flashButton} onPress={() => setTorch(v => !v)} accessibilityLabel="Toggle flashlight">
             <Zap size={24} color={Colors.white} />
           </TouchableOpacity>
         </View>

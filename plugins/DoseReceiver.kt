@@ -14,7 +14,7 @@ import org.json.JSONObject
 import java.util.Calendar
 
 class DosePackage : ReactPackage {
-  override fun createNativeModules(ctx: ReactApplicationContext): List<NativeModule> = listOf(DoseModule(ctx))
+  override fun createNativeModules(ctx: ReactApplicationContext): List<NativeModule> = listOf(DoseModule(ctx), LabelScanner(ctx))
   override fun createViewManagers(ctx: ReactApplicationContext): List<ViewManager<*, *>> = emptyList()
 }
 
