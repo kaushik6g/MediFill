@@ -97,7 +97,7 @@ export function parseLocalDate(s: string): Date | null {
   return isNaN(d.getTime()) ? null : d;
 }
 
-/** Latest expiry accepted — anything further out is almost certainly a typo in the year. */
+/** Ask the user to double-check distant years without blocking a valid date. */
 export function maxExpiryDate(now: Date = new Date()): Date {
   const d = localMidnight(now);
   d.setFullYear(d.getFullYear() + MAX_EXPIRY_YEARS);
@@ -114,7 +114,7 @@ export function validateExpiry(
     return { error: 'This date has already passed — the medicine is expired', warning: '' };
   }
   if (localMidnight(expiry) > maxExpiryDate(now)) {
-    return { error: `That's more than ${MAX_EXPIRY_YEARS} years away — check the year`, warning: '' };
+    return { error: '', warning: 'More than 10 years away. Double-check the printed expiry year.' };
   }
   if (days === 0) return { error: '', warning: 'Expires today — it can only be used today' };
   if (days <= 30) return { error: '', warning: `Expires in ${days} day${days === 1 ? '' : 's'}` };
