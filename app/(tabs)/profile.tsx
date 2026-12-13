@@ -384,12 +384,14 @@ export default function ProfileScreen() {
                   >
                     <Text style={styles.switchPillText}>Switch</Text>
                   </TouchableOpacity>
+                  {u.id !== 'auth' && (
                   <TouchableOpacity
                     style={styles.deletePill}
                     onPress={() => handleDeleteUser(u.id, u.name)}
                   >
                     <Trash2 size={13} color={Colors.danger} />
                   </TouchableOpacity>
+                  )}
                 </>
               )}
             </View>

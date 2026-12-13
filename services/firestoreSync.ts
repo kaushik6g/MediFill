@@ -1,124 +1,62 @@
 import { supabase } from '../config/supabase';
+import type { Medicine } from '../context/MedicineContext';
 
-// ─── Types ────────────────────────────────────────────────────────────────────
-
-// Minimal shape the sync needs. (It used to have `[key: string]: unknown`, which
-// TypeScript won't match against the app's `Medicine` interface.)
-interface MedicineRecord {
-  id: string;
-  createdAt?: string;
+// Match the snake_case columns in supabase_schema.sql in both directions.
+function toRow(uid: string, med: Medicine) {
+  return {
+    user_id: uid, id: med.id, name: med.name, dosage: med.dosage,
+    frequency: med.frequency, notes: med.notes ?? null, interactions: med.interactions ?? [],
+    total_quantity: med.totalQuantity, current_quantity: med.currentQuantity,
+    expiry_date: med.expiryDate, time_to_take: med.timeToTake ?? [], created_at: med.createdAt,
+  };
 }
 
-// ─── Helpers ──────────────────────────────────────────────────────────────────
+function fromRow(row: ReturnType<typeof toRow>): Medicine {
+  return {
+    id: row.id, name: row.name, dosage: row.dosage ?? '', frequency: row.frequency ?? '',
+    notes: row.notes ?? undefined, interactions: row.interactions ?? [],
+    totalQuantity: row.total_quantity, currentQuantity: row.current_quantity,
+    expiryDate: row.expiry_date, timeToTake: row.time_to_take ?? [], createdAt: row.created_at,
+  };
+}
 
-/**
- * Save (upsert) a single medicine to the cloud for the given user.
- */
-export async function saveMedicineToCloud(
-  uid: string,
-  medicine: MedicineRecord
-): Promise<void> {
-  const { error } = await supabase.from('medicines').upsert(
-    { ...medicine, user_id: uid },
-    { onConflict: 'id' }
-  );
+export async function saveMedicineToCloud(uid: string, medicine: Medicine): Promise<void> {
+  const { error } = await supabase.from('medicines').upsert(toRow(uid, medicine), { onConflict: 'id' });
   if (error) console.warn('saveMedicineToCloud error:', error.message);
 }
 
-/**
- * Replace all cloud medicines for a user with the given list (used on first sync).
- */
-export async function saveAllMedicinesToCloud(
-  uid: string,
-  medicines: MedicineRecord[]
-): Promise<void> {
-  // Delete existing rows for this user first
-  const { error: deleteError } = await supabase
-    .from('medicines')
-    .delete()
-    .eq('user_id', uid);
-
-  if (deleteError) {
-    console.warn('saveAllMedicinesToCloud delete error:', deleteError.message);
-    return;
-  }
-
-  if (medicines.length === 0) return;
-
-  const rows = medicines.map((m) => ({ ...m, user_id: uid }));
-  const { error: insertError } = await supabase.from('medicines').insert(rows);
-  if (insertError) {
-    console.warn('saveAllMedicinesToCloud insert error:', insertError.message);
-  }
-}
-
-/**
- * Delete a single medicine from the cloud.
- */
-export async function deleteMedicineFromCloud(
-  uid: string,
-  medicineId: string
-): Promise<void> {
-  const { error } = await supabase
-    .from('medicines')
-    .delete()
-    .eq('id', medicineId)
-    .eq('user_id', uid);
+export async function deleteMedicineFromCloud(uid: string, medicineId: string): Promise<void> {
+  const { error } = await supabase.from('medicines').delete().eq('id', medicineId).eq('user_id', uid);
   if (error) console.warn('deleteMedicineFromCloud error:', error.message);
 }
 
-/**
- * Subscribe to realtime changes on the user's medicines.
- * Returns an unsubscribe function.
- */
 export function subscribeMedicines(
   uid: string,
-  onData: (medicines: MedicineRecord[]) => void,
-  onError?: (error: Error) => void
+  onData: (medicines: Medicine[]) => void,
+  onError: (error: Error) => void,
+  revision: () => number,
 ): () => void {
-  // Initial fetch
-  supabase
-    .from('medicines')
-    .select('*')
-    .eq('user_id', uid)
-    .order('created_at', { ascending: false })
-    .then(({ data, error }) => {
-      if (error) {
-        onError?.(new Error(error.message));
-      } else {
-        onData((data ?? []) as MedicineRecord[]);
-      }
-    });
+  let request = 0;
+  const refresh = async () => {
+    const current = ++request;
+    const start = revision();
+    const { data, error } = await supabase.from('medicines').select('*')
+      .eq('user_id', uid).order('created_at', { ascending: false });
+    // Ignore stale fetches after a profile switch, newer request or local edit.
+    if (current !== request || start !== revision()) return;
+    if (error) return onError(new Error(error.message));
+    onData((data ?? []).filter(row => row.user_id === uid).map(fromRow));
+  };
 
-  // Realtime subscription
-  const channel = supabase
-    .channel(`medicines:${uid}`)
-    .on(
-      'postgres_changes',
-      {
-        event: '*',
-        schema: 'public',
-        table: 'medicines',
-        filter: `user_id=eq.${uid}`,
-      },
-      async () => {
-        // Re-fetch on any change
-        const { data, error } = await supabase
-          .from('medicines')
-          .select('*')
-          .eq('user_id', uid)
-          .order('created_at', { ascending: false });
-
-        if (error) {
-          onError?.(new Error(error.message));
-        } else {
-          onData((data ?? []) as MedicineRecord[]);
-        }
-      }
-    )
+  void refresh();
+  const channel = supabase.channel('medicines:' + uid)
+    .on('postgres_changes', {
+      event: '*', schema: 'public', table: 'medicines', filter: 'user_id=eq.' + uid,
+    }, refresh)
     .subscribe();
 
   return () => {
+    request++;
     supabase.removeChannel(channel);
   };
 }
