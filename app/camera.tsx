@@ -15,6 +15,8 @@ import * as ImagePicker from 'expo-image-picker';
 import { X, Zap, ImageIcon, RotateCcw, Camera as CameraIcon } from 'lucide-react-native';
 import { router } from 'expo-router';
 import { Colors, Spacing, FontSize, BorderRadius, Shadow } from '../constants/theme';
+import { readAngle } from '../services/angleScan';
+import type { Angle } from '../utils/scanAngles';
 import LabelReview from '../components/LabelReview';
 import { recognizeText } from '../services/ocrService';
 
@@ -237,12 +239,12 @@ ${message}`);
   }
 }
 
-async function processImage(uri: string, retry: () => void, review?: (text: string) => void) {
+async function processImage(uri: string, retry: () => void, review?: (angle: Angle) => void) {
   try {
     let recognizedText = '';
 
     try {
-      // Android uses the bundled on-device model via Metro platform resolution.
+      if (Platform.OS === 'android' && review) return review(await readAngle(uri));
       recognizedText = await recognizeText(uri);
     } catch (ocrError: any) {
       if (Platform.OS === 'android') {
@@ -263,7 +265,6 @@ async function processImage(uri: string, retry: () => void, review?: (text: stri
     }
 
     if (recognizedText) {
-      if (Platform.OS === 'android' && review) return review(recognizedText);
       const parsed = parseOCRText(recognizedText);
       router.navigate({
         pathname: '/(tabs)/add',
@@ -299,7 +300,7 @@ function LiveCameraScreen({ onUseFallback }: { onUseFallback: () => void }) {
   const [permission, requestPermission] = useCameraPermissions();
   const [capturedImage, setCapturedImage] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
-  const [scanText, setScanText] = useState('');
+  const [angle, setAngle] = useState<Angle | null>(null);
   const [torch, setTorch] = useState(false);
   const cameraRef = useRef<CameraView>(null);
 
@@ -319,7 +320,7 @@ function LiveCameraScreen({ onUseFallback }: { onUseFallback: () => void }) {
         return;
       }
       setCapturedImage(photo.uri);
-      await processImage(photo.uri, () => setCapturedImage(null), setScanText);
+      await processImage(photo.uri, () => setCapturedImage(null), setAngle);
     } catch (error) {
       console.error('Error capturing image:', error);
       showAlert('Error', 'Failed to capture image. Please try again.', [{ text: 'OK' }]);
@@ -338,7 +339,7 @@ function LiveCameraScreen({ onUseFallback }: { onUseFallback: () => void }) {
       if (!result.canceled && result.assets[0]) {
         setIsProcessing(true);
         setCapturedImage(result.assets[0].uri);
-        await processImage(result.assets[0].uri, () => setCapturedImage(null), setScanText);
+        await processImage(result.assets[0].uri, () => setCapturedImage(null), setAngle);
       }
     } catch (error) {
       console.error('Error picking image:', error);
@@ -348,9 +349,9 @@ function LiveCameraScreen({ onUseFallback }: { onUseFallback: () => void }) {
     }
   };
 
-  if (capturedImage && scanText) {
-    return <LabelReview uri={capturedImage} text={scanText}
-      retry={() => { setScanText(''); setCapturedImage(null); }} />;
+  if (capturedImage && angle) {
+    return <LabelReview first={angle}
+      retry={() => { setAngle(null); setCapturedImage(null); }} />;
   }
 
   // Permission not yet loaded
@@ -450,7 +451,7 @@ function LiveCameraScreen({ onUseFallback }: { onUseFallback: () => void }) {
             <View style={[styles.scanCorner, styles.bottomRight]} />
           </View>
           <Text style={styles.scanHint}>
-            {Platform.OS === 'android' ? 'Frame one printed English label. Avoid glare.' : 'Align the medicine label within the frame'}
+            {Platform.OS === 'android' ? 'Scan the front first. Add side angles on the next screen.' : 'Align the medicine label within the frame'}
           </Text>
         </View>
 

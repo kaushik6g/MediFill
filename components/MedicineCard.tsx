@@ -41,7 +41,6 @@ import {
   digitsOnly,
   daysUntilExpiry as daysUntil,
   validateExpiry,
-  maxExpiryDate,
 } from '../utils/medicineValidation';
 import DateTimePicker from './DateTimePicker';
 import TimePickerModal from './TimePickerModal';
@@ -412,7 +411,6 @@ const MedicineCard: React.FC<MedicineCardProps> = ({ medicine }) => {
                   mode="date"
                   display="default"
                   minimumDate={new Date()}
-                  maximumDate={maxExpiryDate()}
                   onChange={(_e, d) => {
                     setShowDatePicker(false);
                     if (d) setEditExpiry(d);
