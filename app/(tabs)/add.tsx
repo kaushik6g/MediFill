@@ -318,7 +318,7 @@ export default function AddMedicineScreen() {
                 </View>
                 <View>
                   <Text style={styles.scanTitle}>Scan Medicine Label</Text>
-                  <Text style={styles.scanSub}>{Platform.OS === 'android' ? 'Offline · English labels and numbers' : 'Auto-fill details with your camera'}</Text>
+                  <Text style={styles.scanSub}>{Platform.OS === 'android' ? 'Offline · Scan front and side labels' : 'Auto-fill details with your camera'}</Text>
                 </View>
               </View>
               <View style={styles.scanArrow}>
