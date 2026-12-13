@@ -1,11 +1,13 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import {
+  AppState,
   View,
   Text,
   StyleSheet,
   ScrollView,
   TouchableOpacity,
 } from 'react-native';
+import { doseIsDue } from '../../utils/profileSchedule';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import {
   Clock,
@@ -106,10 +108,24 @@ export default function ScheduleScreen() {
   }, [medicines, takenMap, dateStr]);
 
   // ── Toggle taken ──────────────────────────────────────────────────────────
-  const isFutureDay = dateStr > localDateKey();
+  // Refresh at the local minute boundary and immediately after returning to the app.
+  const [, tick] = useState(0);
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = () => {
+      clearTimeout(timer);
+      tick(n => n + 1);
+      timer = setTimeout(refresh, 60000 - Date.now() % 60000);
+    };
+    refresh();
+    const listener = AppState.addEventListener('change', state => {
+      if (state === 'active') refresh();
+    });
+    return () => { clearTimeout(timer); listener.remove(); };
+  }, []);
 
   const toggleMedicineTaken = async (medicineId: string, time: string) => {
-    if (isFutureDay) return; // can't take tomorrow's dose today
+    if (!doseIsDue(selectedDate, time)) return;
     const med = medicines.find(m => m.id === medicineId);
     if (!med) return;
     if (daysUntilExpiry(med.expiryDate, selectedDate) < 0) return; // expired — don't take
@@ -260,7 +276,9 @@ export default function ScheduleScreen() {
             </Text>
           </Animated.View>
         ) : (
-          schedule.map((item, idx) => (
+          schedule.map((item, idx) => {
+            const upcoming = !doseIsDue(selectedDate, item.time, today);
+            return (
             <Animated.View
               key={item.id}
               entering={FadeInRight.delay(idx * 70).duration(380)}
@@ -305,12 +323,12 @@ export default function ScheduleScreen() {
                       </View>
                     ) : (
                     <TouchableOpacity
-                      style={[styles.takeBtn, med.taken && styles.takeBtnDone, isFutureDay && styles.takeBtnUpcoming]}
+                      style={[styles.takeBtn, med.taken && styles.takeBtnDone, upcoming && styles.takeBtnUpcoming]}
                       onPress={() => toggleMedicineTaken(med.id, item.time)}
                       activeOpacity={0.75}
-                      disabled={isFutureDay}
+                      disabled={upcoming}
                     >
-                      {isFutureDay ? (
+                      {upcoming ? (
                         <Text style={[styles.takeBtnText, { color: Colors.textMuted }]}>Upcoming</Text>
                       ) : med.taken ? (
                         <>
@@ -326,7 +344,8 @@ export default function ScheduleScreen() {
                 ))}
               </View>
             </Animated.View>
-          ))
+            );
+          })
         )}
         <View style={{ height: 100 }} />
       </ScrollView>

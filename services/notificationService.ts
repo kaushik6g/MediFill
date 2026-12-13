@@ -200,6 +200,19 @@ async function oneTimeReset(): Promise<void> {
 
 if (!isWeb) syncQueue = syncQueue.then(oneTimeReset);
 
+// Serialize logout cleanup with pending scheduling jobs, including legacy reminders.
+export function clearMedicineNotifications(uid?: string) {
+  if (isWeb) return;
+  syncQueue = syncQueue.then(async () => {
+    const ownerKey = 'reminderAccount';
+    if (uid && await AsyncStorage.getItem(ownerKey) === uid) return;
+    await Notifications.cancelAllScheduledNotificationsAsync();
+    await Notifications.dismissAllNotificationsAsync();
+    if (uid) await AsyncStorage.setItem(ownerKey, uid);
+    else await AsyncStorage.removeItem(ownerKey);
+  }).catch(error => console.warn('Reminder cleanup failed', error));
+}
+
 /**
  * Make the OS schedule match the given medicines and settings for this profile:
  * cancel the profile's existing reminders, then schedule

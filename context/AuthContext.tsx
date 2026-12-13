@@ -120,7 +120,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
         try {
           const dbProfile = await fetchProfile(session.user.id);
           if (dbProfile) {
-            setProfile(dbProfile);
+            setProfile(current => current?.uid === dbProfile.uid ? dbProfile : current);
           } else {
             // First sign-in — create profile row
             await upsertProfile(localProfile);

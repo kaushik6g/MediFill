@@ -4,12 +4,13 @@ import { findInteractionsForMedicine, MEDICINE_INTERACTIONS } from '../constants
 import type { UserProfile } from './AuthContext';
 import {
   saveMedicineToCloud,
-  saveAllMedicinesToCloud,
   deleteMedicineFromCloud,
   subscribeMedicines,
 } from '../services/firestoreSync';
+import { profileKey, selectProfile, doseIsDue } from '../utils/profileSchedule';
 import { Platform } from 'react-native';
 import {
+  clearMedicineNotifications,
   syncMedicineReminders,
   primeNotifications,
   sendInstantNotification,
@@ -111,21 +112,10 @@ const alertsKey    = (profileId: string) => `alerts_${profileId}`;
 const alertIdsKey  = (profileId: string) => `processedAlertIds_${profileId}`;
 const takenKey     = (profileId: string, dateKey: string) => `taken_${profileId}_${dateKey}`;
 
-/**
- * Read the taken-doses record for one profile and LOCAL date. Also merges the
- * old Schedule-screen format (`schedule_taken_<date>` with keys
- * "<medId>-<HH:MM>-<date>"), which was keyed by UTC date and not per profile.
- */
+// Never import unowned, device-wide records into a signed-in account.
 async function readTaken(profileId: string, dateKey: string): Promise<Record<string, string>> {
   const map: Record<string, string> = {};
   try {
-    const legacy = await AsyncStorage.getItem(`schedule_taken_${dateKey}`);
-    if (legacy) {
-      for (const [k, v] of Object.entries(JSON.parse(legacy) as Record<string, boolean>)) {
-        const m = /^(.*)-(\d{1,2}:\d{2})-\d{4}-\d{2}-\d{2}$/.exec(k);
-        if (v && m) map[`${m[1]}|${m[2]}`] = 'legacy';
-      }
-    }
     const stored = await AsyncStorage.getItem(takenKey(profileId, dateKey));
     if (stored) Object.assign(map, JSON.parse(stored));
   } catch (e) {
@@ -144,13 +134,71 @@ export const useMedicineContext = () => {
 
 export const MedicineProvider: React.FC<{
   children: React.ReactNode;
-  firebaseUid?: string | null;
+  firebaseUid: string | null;
   userProfile?: UserProfile | null;
 }> = ({ children, firebaseUid, userProfile }) => {
+  if (!firebaseUid) return null;
+  return <AccountProfiles key={firebaseUid} uid={firebaseUid} profile={userProfile}>
+    {children}
+  </AccountProfiles>;
+};
+
+type ProfileActions = Pick<MedicineContextType, 'users' | 'addUser' | 'updateUser' | 'deleteUser' | 'setActiveUser'>;
+
+function AccountProfiles({ uid, profile, children }: {
+  uid: string; profile?: UserProfile | null; children: React.ReactNode;
+}) {
+  const key = profileKey(uid, 'profiles');
+  const [saved, setSaved] = useState<User[] | null>(null);
+  useEffect(() => {
+    let live = true;
+    clearMedicineNotifications(uid);
+    AsyncStorage.getItem(key).then(raw => {
+      if (live) setSaved(raw ? JSON.parse(raw) : PLACEHOLDER_USERS);
+    }).catch(error => {
+      console.warn('Could not load profiles', error);
+      if (live) setSaved(PLACEHOLDER_USERS);
+    });
+    return () => { live = false; clearMedicineNotifications(); };
+  }, [key]);
+  if (!saved) return null;
+
+  const owner = profile?.uid === uid ? profileToUser(profile) : PLACEHOLDER_USERS[0];
+  const users = selectProfile([owner, ...saved.filter(u => u.id !== 'auth')],
+    saved.find(u => u.isActive)?.id ?? 'auth');
+  const activeUser = users.find(u => u.isActive)!;
+  const persist = async (list: User[], selected = activeUser.id) => {
+    const next = selectProfile(list, selected);
+    setSaved(next);
+    await AsyncStorage.setItem(key, JSON.stringify(next));
+  };
+  const actions: ProfileActions = {
+    users,
+    addUser: async user => {
+      if (!users.some(u => u.id === user.id)) await persist([...users, user]);
+    },
+    updateUser: user => persist(users.map(u => u.id === user.id ? user : u)),
+    setActiveUser: async id => {
+      if (users.some(u => u.id === id)) await persist(users, id);
+    },
+    deleteUser: async id => {
+      if (id === 'auth') return;
+      const scope = profileKey(uid, id);
+      await persist(users.filter(u => u.id !== id));
+      await AsyncStorage.multiRemove([medicinesKey(scope), alertsKey(scope), alertIdsKey(scope)]);
+      await syncMedicineReminders(scope, []);
+    },
+  };
+  return <ProfileMedicines key={activeUser.id} firebaseUid={uid} activeUser={activeUser} {...actions}>
+    {children}
+  </ProfileMedicines>;
+}
+
+// A profile switch discards all view state and outstanding reads from the previous profile.
+function ProfileMedicines({ children, firebaseUid, activeUser, users, addUser, updateUser, deleteUser, setActiveUser }:
+  ProfileActions & { children: React.ReactNode; firebaseUid: string; activeUser: User }) {
   const [medicines, setMedicines] = useState<Medicine[]>([]);
   const [alerts, setAlerts] = useState<Alert[]>([]);
-  const [users, setUsers] = useState<User[]>(PLACEHOLDER_USERS);
-  const [activeUser, setActiveUserState] = useState<User | null>(PLACEHOLDER_USERS[0]);
   const [processedAlertIds, setProcessedAlertIds] = useState<Set<string>>(new Set());
   // Alerts are only generated once this profile's saved alerts + "already
   // notified" ids have loaded. Generating before that treated every old alert as
@@ -181,29 +229,17 @@ export const MedicineProvider: React.FC<{
   };
 
   // ── Active profile ID helper ──────────────────────────────────────────────
-  const activeProfileId = activeUser?.id ?? 'auth';
-
-  // ── Load medicines for a specific profile ─────────────────────────────────
-  const loadMedicinesForProfile = useCallback(async (profileId: string) => {
+  const activeProfileId = profileKey(firebaseUid, activeUser.id);
+  const revision = useRef(0);
+  const loadMedicines = useCallback(async () => {
+    const start = revision.current;
     try {
-      // Migrate old key on first load for the auth user
-      if (profileId === 'auth') {
-        const legacy = await AsyncStorage.getItem('medicines');
-        if (legacy) {
-          const parsed: Medicine[] = JSON.parse(legacy);
-          if (parsed.length > 0) {
-            await AsyncStorage.setItem(medicinesKey('auth'), legacy);
-            await AsyncStorage.removeItem('medicines'); // clean up legacy key
-          }
-        }
-      }
-      const stored = await AsyncStorage.getItem(medicinesKey(profileId));
-      setMedicines(stored ? JSON.parse(stored) : []);
-    } catch (e) {
-      console.error('Error loading medicines for profile:', e);
-      setMedicines([]);
+      const raw = await AsyncStorage.getItem(medicinesKey(activeProfileId));
+      if (start === revision.current) setMedicines(raw ? JSON.parse(raw) : []);
+    } catch (error) {
+      console.warn('Could not load medicines', error);
     }
-  }, []);
+  }, [activeProfileId]);
 
   const loadAlertsForProfile = useCallback(async (profileId: string) => {
     try {
@@ -224,64 +260,33 @@ export const MedicineProvider: React.FC<{
     }
   }, []);
 
-  // ── Sync real auth user into first slot ───────────────────────────────────
   useEffect(() => {
-    if (!userProfile) return;
-    const authUser = profileToUser(userProfile);
-    setUsers(prev => {
-      const rest = prev.filter(u => u.id !== 'auth');
-      return [authUser, ...rest];
-    });
-    setActiveUserState(prev => (prev?.id === 'auth' || prev === null ? authUser : prev));
-  }, [userProfile]);
-
-  // ── When activeUser changes, reload their medicines + alerts ──────────────
-  useEffect(() => {
-    if (!activeUser) return;
-    const profileId = activeUser.id;
-    setAlertsReadyFor(null);
     const today = localDateKey();
     Promise.all([
-      loadMedicinesForProfile(profileId),
-      loadAlertsForProfile(profileId),
-      readTaken(profileId, today).then(map => { setTakenToday(map); setTakenDate(today); }),
-    ]).then(() => setAlertsReadyFor(profileId));
-  }, [activeUser?.id]);
+      loadMedicines(),
+      loadAlertsForProfile(activeProfileId),
+      readTaken(activeProfileId, today).then(map => { setTakenToday(map); setTakenDate(today); }),
+    ]).then(() => setAlertsReadyFor(activeProfileId));
+  }, [activeProfileId, loadMedicines, loadAlertsForProfile]);
 
-  // ── Load users list from storage ──────────────────────────────────────────
+  // Only the account owner syncs to Supabase. Never seed the cloud from a device cache.
   useEffect(() => {
-    loadUsers();
-  }, []);
-
-  // ── Firestore real-time sync (auth user only) ─────────────────────────────
-  useEffect(() => {
-    if (!firebaseUid) return;
-
-    (async () => {
-      const stored = await AsyncStorage.getItem(medicinesKey('auth'));
-      if (stored) {
-        const local: Medicine[] = JSON.parse(stored);
-        if (local.length > 0) {
-          setIsSyncing(true);
-          await saveAllMedicinesToCloud(firebaseUid, local);
-          setIsSyncing(false);
-        }
-      }
-    })();
-
-    const unsubscribe = subscribeMedicines(
-      firebaseUid,
-      cloudMedicines => {
-        if (cloudMedicines.length > 0 && activeUser?.id === 'auth') {
-          setMedicines(cloudMedicines as Medicine[]);
-          AsyncStorage.setItem(medicinesKey('auth'), JSON.stringify(cloudMedicines));
-        }
-      },
-      error => console.warn('Firestore sync error:', error)
-    );
-
-    return () => unsubscribe();
-  }, [firebaseUid]);
+    if (activeUser.id !== 'auth') return;
+    let live = true;
+    setIsSyncing(true);
+    const unsubscribe = subscribeMedicines(firebaseUid, rows => {
+      if (!live) return;
+      revision.current++;
+      setIsSyncing(false);
+      setMedicines(rows);
+      AsyncStorage.setItem(medicinesKey(activeProfileId), JSON.stringify(rows));
+    }, error => {
+      if (!live) return;
+      setIsSyncing(false);
+      console.warn('Medicine sync failed', error);
+    }, () => revision.current);
+    return () => { live = false; unsubscribe(); };
+  }, [firebaseUid, activeUser.id, activeProfileId]);
 
   // ── Clock tick: re-check reminders every 30s so they fire on time ─────────
   const [clockTick, setClockTick] = useState(0);
@@ -306,29 +311,36 @@ export const MedicineProvider: React.FC<{
   // ── Keep the OS notification schedule in line with this profile's medicines
   // (handles add/edit/delete, stock running out, expiry, and fresh installs).
   useEffect(() => {
+    if (alertsReadyFor !== activeProfileId) return;
     syncMedicineReminders(activeProfileId, medicines, notificationPrefs, takenToday);
-  }, [medicines, activeProfileId, notificationPrefs, takenToday]);
+  }, [medicines, activeProfileId, notificationPrefs, takenToday, alertsReadyFor]);
 
   // Other family profiles keep their reminders too. They used to be scheduled
   // only while that profile was active, so a settings change (or the one-time
   // reset) never reached them.
   useEffect(() => {
     if (alertsReadyFor !== activeProfileId) return;
+    let live = true;
     users
-      .filter(u => u.id !== activeProfileId)
+      .filter(u => u.id !== activeUser.id)
       .forEach(async u => {
         try {
-          const stored = await AsyncStorage.getItem(medicinesKey(u.id));
+          const scope = profileKey(firebaseUid, u.id);
+          const stored = await AsyncStorage.getItem(medicinesKey(scope));
           const meds: Medicine[] = stored ? JSON.parse(stored) : [];
-          syncMedicineReminders(u.id, meds, notificationPrefs, await readTaken(u.id, localDateKey()));
+          const taken = await readTaken(scope, localDateKey());
+          if (live) syncMedicineReminders(scope, meds, notificationPrefs, taken);
         } catch (e) {
           console.warn('Reminder sync for profile failed:', u.id, e);
         }
       });
+    return () => { live = false; };
   }, [alertsReadyFor, users.length, notificationPrefs]);
 
   // ── Storage helpers ───────────────────────────────────────────────────────
   const saveMedicines = async (updated: Medicine[]) => {
+    revision.current++;
+    setIsSyncing(false);
     await AsyncStorage.setItem(medicinesKey(activeProfileId), JSON.stringify(updated));
   };
 
@@ -339,33 +351,6 @@ export const MedicineProvider: React.FC<{
 
   const saveProcessedAlertIds = async (ids: Set<string>) => {
     await AsyncStorage.setItem(alertIdsKey(activeProfileId), JSON.stringify([...ids]));
-  };
-
-  const loadUsers = async () => {
-    try {
-      const stored = await AsyncStorage.getItem('users');
-      if (stored) {
-        const parsed: User[] = JSON.parse(stored);
-        const extra = parsed.filter(u => u.id !== 'auth' && u.id !== '1' && u.id !== '2' && u.id !== '3');
-        if (extra.length > 0) {
-          setUsers(prev => {
-            const authSlot = prev.find(u => u.id === 'auth');
-            return authSlot ? [authSlot, ...extra] : [...PLACEHOLDER_USERS, ...extra];
-          });
-        }
-      }
-    } catch (e) {
-      console.error('Error loading users:', e);
-    }
-  };
-
-  const saveUsers = async (updated: User[]) => {
-    await AsyncStorage.setItem('users', JSON.stringify(updated));
-  };
-
-  // ── Public load (for pull-to-refresh) ────────────────────────────────────
-  const loadMedicines = async () => {
-    await loadMedicinesForProfile(activeProfileId);
   };
 
   // ── Medicine CRUD ──────────────────────────────────────────────────────────
@@ -450,6 +435,7 @@ export const MedicineProvider: React.FC<{
     const dk = localDateKey(date);
     const isToday = dk === localDateKey();
     const map = await readTaken(activeProfileId, dk);
+    if (!doseIsDue(date, time)) return map;
     const key = doseKey(medicine.id, time);
     if (!!map[key] === taken) return map;
 
@@ -499,58 +485,6 @@ export const MedicineProvider: React.FC<{
     }
     return map;
   };
-
-  // ── User management ───────────────────────────────────────────────────────
-  const addUser = async (user: User) => {
-    const updated = [...users, user];
-    setUsers(updated);
-    await saveUsers(updated);
-  };
-
-  const updateUser = async (updatedUser: User) => {
-    const updated = users.map(u => u.id === updatedUser.id ? updatedUser : u);
-    setUsers(updated);
-    await saveUsers(updated);
-    if (activeUser?.id === updatedUser.id) setActiveUserState(updatedUser);
-  };
-
-  const deleteUser = async (id: string) => {
-    if (users.length <= 1) return;
-    // Clean up their medicine storage
-    await AsyncStorage.removeItem(medicinesKey(id));
-    await AsyncStorage.removeItem(alertsKey(id));
-    await AsyncStorage.removeItem(alertIdsKey(id));
-
-    const updated = users.filter(u => u.id !== id);
-    setUsers(updated);
-    await saveUsers(updated);
-
-    if (activeUser?.id === id) {
-      await switchActiveUser(updated[0].id, updated);
-    }
-  };
-
-  // ── Core profile switch logic ─────────────────────────────────────────────
-  const switchActiveUser = async (userId: string, userList: User[] = users) => {
-    const target = userList.find(u => u.id === userId);
-    if (!target) return;
-
-    const updated = userList.map(u => ({ ...u, isActive: u.id === userId }));
-    setUsers(updated);
-    setActiveUserState(target);
-    await saveUsers(updated);
-    await AsyncStorage.setItem('activeUserId', userId);
-
-    // Load medicines + alerts for the new profile
-    setAlertsReadyFor(null);
-    await loadMedicinesForProfile(userId);
-    await loadAlertsForProfile(userId);
-    setTakenToday(await readTaken(userId, localDateKey()));
-    setTakenDate(localDateKey());
-    setAlertsReadyFor(userId);
-  };
-
-  const setActiveUser = async (userId: string) => switchActiveUser(userId);
 
   // ── Alert generation ──────────────────────────────────────────────────────
   const findInteractions = (name: string): string[] =>
@@ -746,6 +680,8 @@ export const MedicineProvider: React.FC<{
   const getInteractionAlerts = () => alerts.filter(a => a.type === 'interaction');
   const getExpiryAlerts = () => alerts.filter(a => a.type === 'expiry');
   const getStockAlerts = () => alerts.filter(a => a.type === 'stock');
+
+  if (alertsReadyFor !== activeProfileId) return null;
 
   return (
     <MedicineContext.Provider
