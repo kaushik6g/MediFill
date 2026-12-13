@@ -87,14 +87,14 @@ function AlertDrawer({
   const getAlertAccent = (type: string, id: string) => {
     if (id.startsWith('empty-') || id.startsWith('expired-')) return Colors.danger;
     if (type === 'stock') return Colors.warning;
-    if (type === 'reminder') return Colors.primary;
+    if (type === 'reminder' || type === 'info') return Colors.primary;
     return Colors.danger;
   };
 
   const getAlertBg = (type: string, id: string) => {
     if (id.startsWith('empty-') || id.startsWith('expired-')) return Colors.dangerLight;
     if (type === 'stock') return Colors.warningLight;
-    if (type === 'reminder') return Colors.primaryLight;
+    if (type === 'reminder' || type === 'info') return Colors.primaryLight;
     return Colors.dangerLight;
   };
 
@@ -102,7 +102,7 @@ function AlertDrawer({
     const color = getAlertAccent(type, id);
     if (type === 'expiry') return <Calendar size={18} color={color} />;
     if (type === 'stock') return <Package size={18} color={color} />;
-    if (type === 'reminder') return <Clock size={18} color={color} />;
+    if (type === 'reminder' || type === 'info') return <Clock size={18} color={color} />;
     return <AlertCircle size={18} color={color} />;
   };
 

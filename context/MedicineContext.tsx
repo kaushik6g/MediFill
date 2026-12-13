@@ -8,7 +8,7 @@ import {
   subscribeMedicines,
 } from '../services/firestoreSync';
 import { profileKey, selectProfile, doseIsDue } from '../utils/profileSchedule';
-import { Platform } from 'react-native';
+import { AppState, Platform } from 'react-native';
 import {
   clearMedicineNotifications,
   syncMedicineReminders,
@@ -20,6 +20,7 @@ import {
   followUpTimesFor,
   followUpMessage,
   formatTime12,
+  parseTime,
   FOLLOW_UP_INTERVAL_MIN,
   LOW_STOCK_PERCENT,
   notificationForTake,
@@ -48,7 +49,7 @@ export interface Medicine {
 
 export interface Alert {
   id: string;
-  type: 'expiry' | 'stock' | 'interaction' | 'reminder';
+  type: 'expiry' | 'stock' | 'interaction' | 'reminder' | 'info';
   title: string;
   description: string;
   medicineIds: string[];
@@ -74,6 +75,7 @@ interface MedicineContextType {
   updateMedicine: (medicine: Medicine) => Promise<void>;
   deleteMedicine: (id: string) => Promise<void>;
   loadMedicines: () => Promise<void>;
+  showMedicineInfo: (medicine: Medicine) => void;
   markAlertAsRead: (id: string) => Promise<void>;
   markAllAlertsAsRead: () => Promise<void>;
   dismissAlert: (id: string) => Promise<void>;
@@ -288,24 +290,48 @@ function ProfileMedicines({ children, firebaseUid, activeUser, users, addUser, u
     return () => { live = false; unsubscribe(); };
   }, [firebaseUid, activeUser.id, activeProfileId]);
 
-  // ── Clock tick: re-check reminders every 30s so they fire on time ─────────
+  // Wake the bell on local minute boundaries, and catch up after backgrounding.
   const [clockTick, setClockTick] = useState(0);
   useEffect(() => {
-    const id = setInterval(() => setClockTick(t => t + 1), 30_000);
-    return () => clearInterval(id);
+    let timer: ReturnType<typeof setTimeout>;
+    const tick = () => {
+      clearTimeout(timer);
+      setClockTick(t => t + 1);
+      timer = setTimeout(tick, 60000 - Date.now() % 60000);
+    };
+    tick();
+    const listener = AppState.addEventListener('change', state => {
+      if (state === 'active') tick();
+    });
+    return () => { clearTimeout(timer); listener.remove(); };
   }, []);
+
+  useEffect(() => {
+    if (alertsReadyFor === activeProfileId) void saveAlerts(alerts);
+  }, [alerts, alertsReadyFor, activeProfileId]);
+
+  const showMedicineInfo = (medicine: Medicine) => {
+    const id = 'info-' + medicine.id;
+    const title = medicine.name + ' · ' + medicine.dosage;
+    const description = [medicine.frequency, medicine.timeToTake?.map(formatTime12).join(', '),
+      medicine.currentQuantity + ' left', 'Expires ' + new Date(medicine.expiryDate).toLocaleDateString()]
+      .filter(Boolean).join(' · ');
+    const info: Alert = { id, title, description, type: 'info', read: false,
+      medicineIds: [medicine.id], createdAt: new Date().toISOString() };
+    setAlerts(prev => [info, ...prev.filter(a => a.id !== id)]);
+    void sendInstantNotification(title, description, id, notificationPrefs, { screen: '/' });
+  };
 
   // ── Alert generation whenever medicines change, and as the clock moves ────
   useEffect(() => {
     const today = localDateKey();
     if (today !== takenDate) {
-      setTakenDate(today);
-      readTaken(activeProfileId, today).then(setTakenToday);
+      readTaken(activeProfileId, today).then(map => { setTakenToday(map); setTakenDate(today); });
     }
   }, [clockTick]);
 
   useEffect(() => {
-    if (alertsReadyFor === activeProfileId && medicines.length > 0) generateAlerts();
+    if (takenDate === localDateKey() && alertsReadyFor === activeProfileId && medicines.length > 0) generateAlerts();
   }, [medicines, clockTick, notificationPrefs, alertsReadyFor, takenToday]);
 
   // ── Keep the OS notification schedule in line with this profile's medicines
@@ -460,8 +486,10 @@ function ProfileMedicines({ children, firebaseUid, activeUser, users, addUser, u
 
     if (qty !== current.currentQuantity) await updateMedicine({ ...current, currentQuantity: qty });
 
-    if (taken) {
-      const doseId = `${medicine.id}-${time}-${dk}`;
+    const doseId = `${medicine.id}-${time}-${dk}`;
+    if (!taken) {
+      setAlerts(prev => prev.filter(a => a.id !== `taken-${doseId}`));
+    } else {
       const now = new Date();
       const takenAt = formatTime12(`${now.getHours()}:${String(now.getMinutes()).padStart(2, '0')}`);
       if (isToday) {
@@ -478,6 +506,12 @@ function ProfileMedicines({ children, firebaseUid, activeUser, users, addUser, u
         med: medicine, left: qty, total: current.totalQuantity, takenAt, isToday, prefs: notificationPrefs,
       });
       if (n) {
+        const confirmation: Alert = {
+          id: 'taken-' + doseId, type: n.kind === 'refill' ? 'stock' : 'reminder',
+          title: n.title, description: n.body, medicineIds: [medicine.id],
+          createdAt: now.toISOString(), read: false,
+        };
+        setAlerts(prev => [confirmation, ...prev.filter(a => a.id !== confirmation.id)]);
         sendInstantNotification(n.title, n.body, n.kind === 'refill' ? n.tag : `taken-${doseId}`, notificationPrefs, {
           kind: n.kind, medicineId: medicine.id, screen: n.screen,
         });
@@ -584,6 +618,12 @@ function ProfileMedicines({ children, firebaseUid, activeUser, users, addUser, u
         if (!isDoseDay(medicine, now)) return;
 
         medicine.timeToTake?.forEach(time => {
+          const slot = parseTime(time);
+          if (!slot || !doseIsDue(now, time, now)) return;
+          if (medicine.timeToTake?.some(other => {
+            const next = parseTime(other);
+            return next && next.hour * 60 + next.minute > slot.hour * 60 + slot.minute && doseIsDue(now, other, now);
+          })) return;
           const [hours, minutes] = time.split(':').map(Number);
           if (isNaN(hours) || isNaN(minutes)) return;
           const reminderTime = new Date();
@@ -594,7 +634,7 @@ function ProfileMedicines({ children, firebaseUid, activeUser, users, addUser, u
           const dk = localDateKey(now);
           const rid = `reminder-${medicine.id}-${time}-${dk}`;
 
-          // "Did you take it?" — every 5 min after the dose time, up to 1 hour.
+          // "Did you take it?" — every five minutes until the next slot or midnight.
           // Only the current one (not a backlog when the app was closed); it
           // replaces the earlier reminder/follow-ups for this dose in the bell.
           const passed = followUpTimesFor(now, time, medicine.timeToTake ?? [])
@@ -647,16 +687,16 @@ function ProfileMedicines({ children, firebaseUid, activeUser, users, addUser, u
 
       if (newAlerts.length > 0) {
         const newIds = new Set(newAlerts.map(a => a.id));
-        const all = [...alerts, ...newAlerts].filter(a => {
-          for (const dose of superseded) {
-            if (a.id === `reminder-${dose}`) return false;
-            if (a.id.startsWith(`followup-${dose}-`) && !newIds.has(a.id)) return false;
-          }
-          return true;
+        setAlerts(previous => {
+          const all = [...newAlerts, ...previous].filter(a => {
+            for (const dose of superseded) {
+              if (a.id === `reminder-${dose}`) return false;
+              if (a.id.startsWith(`followup-${dose}-`) && !newIds.has(a.id)) return false;
+            }
+            return true;
+          });
+          return Array.from(new Map(all.map(a => [a.id, a])).values());
         });
-        const unique = Array.from(new Map(all.map(a => [a.id, a])).values());
-        setAlerts(unique);
-        await saveAlerts(unique);
         setProcessedAlertIds(currentProcessedIds);
         await saveProcessedAlertIds(currentProcessedIds);
       }
@@ -688,6 +728,7 @@ function ProfileMedicines({ children, firebaseUid, activeUser, users, addUser, u
       value={{
         medicines,
         alerts: alerts.filter(a => alertTypeEnabled(a.type, notificationPrefs)),
+        showMedicineInfo,
         markAllAlertsAsRead,
         dismissAlert,
         notificationPrefs,

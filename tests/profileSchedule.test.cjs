@@ -25,7 +25,7 @@ test('dose unlocks at its local minute, including midnight', () => {
   assert.equal(doseIsDue(day, '08:30', new Date(+now + 1)), true);
   assert.equal(doseIsDue(day, '8:29', now), true);
   assert.equal(doseIsDue(new Date(2026, 11, 14), '00:00', now), false);
-  assert.equal(doseIsDue(new Date(2026, 11, 12), '23:59', now), true);
+  assert.equal(doseIsDue(new Date(2026, 11, 12), '23:59', now), false);
   assert.equal(doseIsDue(day, '24:00', now), false);
   assert.equal(doseIsDue(day, '00:00', new Date(2026, 11, 13)), true);
 });

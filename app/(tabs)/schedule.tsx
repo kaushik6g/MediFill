@@ -277,6 +277,7 @@ export default function ScheduleScreen() {
           </Animated.View>
         ) : (
           schedule.map((item, idx) => {
+            const past = dateStr < localDateKey(today);
             const upcoming = !doseIsDue(selectedDate, item.time, today);
             return (
             <Animated.View
@@ -329,7 +330,7 @@ export default function ScheduleScreen() {
                       disabled={upcoming}
                     >
                       {upcoming ? (
-                        <Text style={[styles.takeBtnText, { color: Colors.textMuted }]}>Upcoming</Text>
+                        <Text style={[styles.takeBtnText, { color: Colors.textMuted }]}>{past ? (med.taken ? 'Taken' : 'Not taken') : 'Upcoming'}</Text>
                       ) : med.taken ? (
                         <>
                           <Check size={14} color={Colors.white} />
