@@ -31,6 +31,17 @@ import {
 } from 'lucide-react-native';
 import { Medicine, useMedicineContext } from '../context/MedicineContext';
 import { Colors, Spacing, FontSize, BorderRadius, Shadow } from '../constants/theme';
+import {
+  validateName,
+  normalizeName,
+  checkDuplicate,
+  validateTotalQuantity,
+  validateCurrentQuantity,
+  digitsOnly,
+  daysUntilExpiry as daysUntil,
+  validateExpiry,
+  maxExpiryDate,
+} from '../utils/medicineValidation';
 import DateTimePicker from './DateTimePicker';
 import TimePickerModal from './TimePickerModal';
 
@@ -50,7 +61,7 @@ interface MedicineCardProps {
 }
 
 const MedicineCard: React.FC<MedicineCardProps> = ({ medicine }) => {
-  const { deleteMedicine, updateMedicine } = useMedicineContext();
+  const { deleteMedicine, updateMedicine, medicines } = useMedicineContext();
   const [isEditing, setIsEditing] = useState(false);
 
   // Full edit state — all fields
@@ -80,14 +91,13 @@ const MedicineCard: React.FC<MedicineCardProps> = ({ medicine }) => {
   };
 
   // ── Computed values ───────────────────────────────────────────────────────
-  const daysUntilExpiry = () =>
-    Math.ceil((new Date(medicine.expiryDate).getTime() - Date.now()) / 86400000);
+  const daysUntilExpiry = () => daysUntil(medicine.expiryDate);
 
   const pctRemaining = () =>
     (medicine.currentQuantity / medicine.totalQuantity) * 100;
 
-  const isExpired      = daysUntilExpiry() <= 0;
-  const isExpiringSoon = daysUntilExpiry() <= 30 && daysUntilExpiry() > 0;
+  const isExpired      = daysUntilExpiry() < 0;
+  const isExpiringSoon = daysUntilExpiry() <= 30 && daysUntilExpiry() >= 0;
   const isRunningLow   = pctRemaining() <= 20;
   const hasInteractions = medicine.interactions && medicine.interactions.length > 0;
 
@@ -123,24 +133,26 @@ const MedicineCard: React.FC<MedicineCardProps> = ({ medicine }) => {
     );
   };
 
+  // Same rules as the Add form, shown inline (Alert.alert does nothing on web).
+  const editDuplicate = checkDuplicate(editName, editDosage, medicines, medicine.id);
+  const editErrors = {
+    name: validateName(editName) || editDuplicate.error,
+    dosage: editDosage.trim() ? '' : 'Enter the dosage (e.g. 500mg)',
+    total: validateTotalQuantity(editTotalQty),
+    current: validateCurrentQuantity(editCurrentQty, editTotalQty),
+  };
+  const expiryChanged = daysUntil(editExpiry) !== daysUntil(medicine.expiryDate);
+  const editExpiryCheck = validateExpiry(editExpiry);
+  const editExpiryError = expiryChanged ? editExpiryCheck.error : '';
+  const editHasErrors = Object.values(editErrors).some(Boolean) || !!editExpiryError;
+
   const handleSaveEdit = () => {
+    if (editHasErrors) return;
     const total   = Number(editTotalQty);
     const current = Number(editCurrentQty);
-    if (!editName.trim()) {
-      Alert.alert('Required', 'Medicine name cannot be empty.'); return;
-    }
-    if (!editDosage.trim()) {
-      Alert.alert('Required', 'Dosage cannot be empty.'); return;
-    }
-    if (isNaN(total) || total <= 0) {
-      Alert.alert('Invalid', 'Total quantity must be greater than 0.'); return;
-    }
-    if (isNaN(current) || current < 0 || current > total) {
-      Alert.alert('Invalid', `Current quantity must be between 0 and ${total}.`); return;
-    }
     updateMedicine({
       ...medicine,
-      name:            editName.trim(),
+      name:            normalizeName(editName),
       dosage:          editDosage.trim(),
       frequency:       editFrequency,
       totalQuantity:   total,
@@ -218,7 +230,7 @@ const MedicineCard: React.FC<MedicineCardProps> = ({ medicine }) => {
           <View style={[styles.chip, { borderColor: getExpiryColor() + '44' }]}>
             <Calendar size={11} color={getExpiryColor()} />
             <Text style={[styles.chipText, { color: getExpiryColor() }]}>
-              {isExpired ? 'Expired' : `${daysUntilExpiry()}d left`}
+              {isExpired ? 'Expired' : daysUntilExpiry() === 0 ? 'Expires today' : `${daysUntilExpiry()}d left`}
             </Text>
           </View>
         </View>
@@ -249,7 +261,11 @@ const MedicineCard: React.FC<MedicineCardProps> = ({ medicine }) => {
             {isExpiringSoon && !isExpired && (
               <View style={[styles.warn, styles.warnYellow]}>
                 <Calendar size={12} color={Colors.warning} />
-                <Text style={styles.warnTextYellow}>Expires in {daysUntilExpiry()} days</Text>
+                <Text style={styles.warnTextYellow}>
+                  {daysUntilExpiry() === 0
+                    ? 'Expires today'
+                    : `Expires in ${daysUntilExpiry()} day${daysUntilExpiry() === 1 ? '' : 's'}`}
+                </Text>
               </View>
             )}
             {isRunningLow && (
@@ -294,22 +310,33 @@ const MedicineCard: React.FC<MedicineCardProps> = ({ medicine }) => {
               {/* ── Name ── */}
               <Text style={styles.label}>Medicine Name *</Text>
               <TextInput
-                style={styles.input}
+                style={[styles.input, !!editErrors.name && styles.inputError]}
                 value={editName}
                 onChangeText={setEditName}
+                onBlur={() => setEditName(n => normalizeName(n))}
                 placeholder="e.g. Paracetamol"
                 placeholderTextColor={Colors.textMuted}
+                autoCapitalize="words"
+                autoCorrect={false}
+                maxLength={80}
               />
+              {editErrors.name ? (
+                <Text style={styles.fieldError}>⚠ {editErrors.name}</Text>
+              ) : editDuplicate.warning ? (
+                <Text style={styles.fieldWarn}>ⓘ {editDuplicate.warning}</Text>
+              ) : null}
 
               {/* ── Dosage ── */}
               <Text style={styles.label}>Dosage *</Text>
               <TextInput
-                style={styles.input}
+                style={[styles.input, !!editErrors.dosage && styles.inputError]}
                 value={editDosage}
                 onChangeText={setEditDosage}
                 placeholder="e.g. 500mg"
                 placeholderTextColor={Colors.textMuted}
+                maxLength={30}
               />
+              {editErrors.dosage ? <Text style={styles.fieldError}>⚠ {editErrors.dosage}</Text> : null}
 
               {/* ── Frequency ── */}
               <Text style={styles.label}>Frequency</Text>
@@ -331,35 +358,39 @@ const MedicineCard: React.FC<MedicineCardProps> = ({ medicine }) => {
 
               {/* ── Quantity row ── */}
               <View style={styles.qtyRow}>
-                <View style={{ flex: 1 }}>
+                <View style={{ flex: 1, minWidth: 0 }}>
                   <Text style={styles.label}>Total Qty *</Text>
                   <TextInput
-                    style={styles.input}
+                    style={[styles.input, !!editErrors.total && styles.inputError]}
                     value={editTotalQty}
-                    onChangeText={setEditTotalQty}
-                    keyboardType="numeric"
+                    onChangeText={t => setEditTotalQty(digitsOnly(t))}
+                    keyboardType="number-pad"
+                    maxLength={5}
                     placeholder="30"
                     placeholderTextColor={Colors.textMuted}
                   />
+                  {editErrors.total ? <Text style={styles.fieldError}>⚠ {editErrors.total}</Text> : null}
                 </View>
                 <View style={{ width: 12 }} />
-                <View style={{ flex: 1 }}>
+                <View style={{ flex: 1, minWidth: 0 }}>
                   <Text style={styles.label}>Current Qty *</Text>
                   <TextInput
-                    style={styles.input}
+                    style={[styles.input, !!editErrors.current && styles.inputError]}
                     value={editCurrentQty}
-                    onChangeText={setEditCurrentQty}
-                    keyboardType="numeric"
+                    onChangeText={t => setEditCurrentQty(digitsOnly(t))}
+                    keyboardType="number-pad"
+                    maxLength={5}
                     placeholder="25"
                     placeholderTextColor={Colors.textMuted}
                   />
+                  {editErrors.current ? <Text style={styles.fieldError}>⚠ {editErrors.current}</Text> : null}
                 </View>
               </View>
 
               {/* ── Expiry Date ── */}
               <Text style={styles.label}>Expiry Date</Text>
               <TouchableOpacity
-                style={[styles.input, styles.dateBtn]}
+                style={[styles.input, styles.dateBtn, !!editExpiryError && styles.inputError]}
                 onPress={() => setShowDatePicker(true)}
               >
                 <Calendar size={15} color={Colors.primary} />
@@ -367,11 +398,20 @@ const MedicineCard: React.FC<MedicineCardProps> = ({ medicine }) => {
                   {editExpiry.toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' })}
                 </Text>
               </TouchableOpacity>
+              {editExpiryError ? (
+                <Text style={styles.fieldError}>⚠ {editExpiryError}</Text>
+              ) : !expiryChanged && daysUntil(medicine.expiryDate) < 0 ? (
+                <Text style={styles.fieldError}>⚠ This medicine has expired — pick the new pack's expiry date</Text>
+              ) : editExpiryCheck.warning ? (
+                <Text style={styles.fieldWarn}>ⓘ {editExpiryCheck.warning}</Text>
+              ) : null}
               {showDatePicker && (
                 <DateTimePicker
                   value={editExpiry}
                   mode="date"
                   display="default"
+                  minimumDate={new Date()}
+                  maximumDate={maxExpiryDate()}
                   onChange={(_e, d) => {
                     setShowDatePicker(false);
                     if (d) setEditExpiry(d);
@@ -416,7 +456,11 @@ const MedicineCard: React.FC<MedicineCardProps> = ({ medicine }) => {
               />
 
               {/* ── Save ── */}
-              <TouchableOpacity style={styles.saveBtn} onPress={handleSaveEdit}>
+              <TouchableOpacity
+                style={[styles.saveBtn, editHasErrors && { opacity: 0.45 }]}
+                onPress={handleSaveEdit}
+                disabled={editHasErrors}
+              >
                 <Save size={18} color={Colors.white} />
                 <Text style={styles.saveBtnText}>Save Changes</Text>
               </TouchableOpacity>
@@ -446,6 +490,9 @@ const MedicineCard: React.FC<MedicineCardProps> = ({ medicine }) => {
 };
 
 const styles = StyleSheet.create({
+  inputError: { borderColor: Colors.danger },
+  fieldError: { fontSize: 11, color: Colors.danger, marginTop: -8, marginBottom: 12, lineHeight: 16 },
+  fieldWarn: { fontSize: 11, color: Colors.warning, marginTop: -8, marginBottom: 12, lineHeight: 16 },
   // ── Card ──────────────────────────────────────────────────────────────────
   card: {
     backgroundColor: Colors.white,

@@ -11,7 +11,6 @@ import {
   Modal,
   Switch,
   ActivityIndicator,
-  Linking,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import Animated, { FadeIn, FadeInDown, FadeInRight } from 'react-native-reanimated';
@@ -20,39 +19,22 @@ import {
   LogOut,
   ChevronRight,
   ChevronLeft,
-  Shield,
-  CircleHelp as HelpCircle,
   UserPlus,
-  Pill,
   Trash2,
   X,
   Check,
   Users,
   Cloud,
   Pencil,
-  Settings,
-  Mail,
-  Star,
-  MessageCircle,
-  Lock,
-  Eye,
-  EyeOff,
-  Smartphone,
-  Info,
 } from 'lucide-react-native';
 import { useMedicineContext } from '../../context/MedicineContext';
 import { useAuth } from '../../context/AuthContext';
 import { Colors, Spacing, FontSize, BorderRadius, Shadow } from '../../constants/theme';
 import TimePickerModal from '../../components/TimePickerModal';
+import { daysUntilExpiry } from '../../utils/medicineValidation';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
-type ProfileView =
-  | 'main'
-  | 'profiles'
-  | 'notifications'
-  | 'privacy'
-  | 'help'
-  | 'appSettings';
+type ProfileView = 'main' | 'profiles' | 'notifications';
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 function getInitials(name: string) {
@@ -168,6 +150,7 @@ export default function ProfileScreen() {
   const {
     users, activeUser, medicines,
     setActiveUser, addUser, deleteUser, isSyncing,
+    notificationPrefs: prefs, updateNotificationPrefs,
   } = useMedicineContext();
   const { user, profile, signOut, updateDisplayName } = useAuth();
 
@@ -183,17 +166,13 @@ export default function ProfileScreen() {
   const [newName, setNewName] = useState('');
   const [newEmail, setNewEmail] = useState('');
 
-  // Notification prefs
-  const [notifReminders, setNotifReminders] = useState(true);
-  const [notifExpiry, setNotifExpiry] = useState(true);
-  const [notifStock, setNotifStock] = useState(true);
-  const [notifInteractions, setNotifInteractions] = useState(true);
-
-  // Do Not Disturb
-  const [dndEnabled, setDndEnabled] = useState(false);
-  const [dndStart, setDndStart] = useState('22:00'); // 10:00 PM
-  const [dndEnd, setDndEnd] = useState('07:00');   // 7:00 AM
+  // Notification settings are saved on the device and used by the reminder
+  // scheduler and alert generator (see MedicineContext / notificationService).
   const [showDndPicker, setShowDndPicker] = useState<'start' | 'end' | null>(null);
+  const enabledCount = [prefs.doseReminders, prefs.expiryAlerts, prefs.lowStockAlerts, prefs.interactionWarnings]
+    .filter(Boolean).length;
+  const notificationsSummary =
+    enabledCount === 4 ? 'All on' : enabledCount === 0 ? 'All off' : `${enabledCount} of 4 on`;
 
   // Format HH:MM → h:MM AM/PM
   const fmt12 = (t: string) => {
@@ -202,21 +181,9 @@ export default function ProfileScreen() {
     return `${h % 12 || 12}:${String(m).padStart(2, '0')} ${h >= 12 ? 'PM' : 'AM'}`;
   };
 
-  // App settings
-  const [darkMode, setDarkMode] = useState(false);
-  const [biometrics, setBiometrics] = useState(false);
-  const [autoSync, setAutoSync] = useState(true);
-
-  // Privacy
-  const [analyticsEnabled, setAnalyticsEnabled] = useState(true);
-  const [crashReports, setCrashReports] = useState(true);
-
   // ── Computed ────────────────────────────────────────────────────────────
   const totalMeds = medicines.length;
-  const activeMeds = medicines.filter(m => {
-    const d = Math.ceil((new Date(m.expiryDate).getTime() - Date.now()) / 86400000);
-    return d > 0 && m.currentQuantity > 0;
-  }).length;
+  const activeMeds = medicines.filter(m => daysUntilExpiry(m.expiryDate) >= 0 && m.currentQuantity > 0).length;
   const lowStockMeds = medicines.filter(m => (m.currentQuantity / m.totalQuantity) <= 0.2).length;
 
   const isViewingOtherProfile = activeUser && activeUser.id !== 'auth';
@@ -292,33 +259,33 @@ export default function ProfileScreen() {
         <ToggleRow
           icon={<Bell size={16} color={Colors.primary} />}
           label="Dose Reminders"
-          subtitle="Get notified when it's time to take your medicine"
-          value={notifReminders}
-          onChange={setNotifReminders}
+          subtitle="At the dose time, then every 5 min until you tap Take in Schedule"
+          value={prefs.doseReminders}
+          onChange={v => updateNotificationPrefs({ doseReminders: v })}
         />
         <ToggleRow
           icon={<Bell size={16} color={Colors.warning} />}
           iconBg={Colors.warningLight}
           label="Expiry Alerts"
-          subtitle="Warn me 30 days before medicines expire"
-          value={notifExpiry}
-          onChange={setNotifExpiry}
+          subtitle="30, 7 and 1 day before, on the day, and after it expires (9:00 AM)"
+          value={prefs.expiryAlerts}
+          onChange={v => updateNotificationPrefs({ expiryAlerts: v })}
         />
         <ToggleRow
           icon={<Bell size={16} color={Colors.danger} />}
           iconBg={Colors.dangerLight}
           label="Low Stock Alerts"
-          subtitle="Alert when stock falls below 20%"
-          value={notifStock}
-          onChange={setNotifStock}
+          subtitle="Alert when stock falls to 20% or runs out"
+          value={prefs.lowStockAlerts}
+          onChange={v => updateNotificationPrefs({ lowStockAlerts: v })}
         />
         <ToggleRow
           icon={<Bell size={16} color={Colors.accent} />}
           iconBg={Colors.accentLight}
           label="Interaction Warnings"
           subtitle="Notify me of potential drug interactions"
-          value={notifInteractions}
-          onChange={setNotifInteractions}
+          value={prefs.interactionWarnings}
+          onChange={v => updateNotificationPrefs({ interactionWarnings: v })}
           noBorder
         />
       </Card>
@@ -329,12 +296,12 @@ export default function ProfileScreen() {
           icon={<Bell size={16} color={Colors.textTertiary} />}
           iconBg={Colors.surfaceSecondary}
           label="Do Not Disturb"
-          subtitle={dndEnabled ? `${fmt12(dndStart)} – ${fmt12(dndEnd)}` : 'Disabled'}
-          value={dndEnabled}
-          onChange={setDndEnabled}
+          subtitle={prefs.dndEnabled ? `${fmt12(prefs.dndStart)} – ${fmt12(prefs.dndEnd)}` : 'Disabled'}
+          value={prefs.dndEnabled}
+          onChange={v => updateNotificationPrefs({ dndEnabled: v })}
           noBorder
         />
-        {dndEnabled && (
+        {prefs.dndEnabled && (
           <View style={styles.dndTimeRow}>
             <View style={styles.dndTimeBlock}>
               <Text style={styles.dndTimeLabel}>From</Text>
@@ -343,7 +310,7 @@ export default function ProfileScreen() {
                 onPress={() => setShowDndPicker('start')}
               >
                 <Bell size={13} color={Colors.primary} />
-                <Text style={styles.dndTimeBtnText}>{fmt12(dndStart)}</Text>
+                <Text style={styles.dndTimeBtnText}>{fmt12(prefs.dndStart)}</Text>
               </TouchableOpacity>
             </View>
             <Text style={styles.dndTimeSep}>—</Text>
@@ -354,12 +321,20 @@ export default function ProfileScreen() {
                 onPress={() => setShowDndPicker('end')}
               >
                 <Bell size={13} color={Colors.primary} />
-                <Text style={styles.dndTimeBtnText}>{fmt12(dndEnd)}</Text>
+                <Text style={styles.dndTimeBtnText}>{fmt12(prefs.dndEnd)}</Text>
               </TouchableOpacity>
             </View>
           </View>
         )}
+        {prefs.dndEnabled && (
+          <Text style={styles.dndNote}>
+            {prefs.dndStart === prefs.dndEnd
+              ? 'Start and end are the same time, so quiet hours are off. Pick a different end time.'
+              : 'Reminders in this window still arrive, but silently — no sound or vibration.'}
+          </Text>
+        )}
       </Card>
+
     </Animated.View>
   );
 
@@ -367,231 +342,14 @@ export default function ProfileScreen() {
   const renderDndPickerModal = () => (
     <TimePickerModal
       visible={showDndPicker !== null}
-      initialTime={showDndPicker === 'start' ? dndStart : dndEnd}
+      initialTime={showDndPicker === 'start' ? prefs.dndStart : prefs.dndEnd}
       onConfirm={(time) => {
-        if (showDndPicker === 'start') setDndStart(time);
-        else setDndEnd(time);
+        if (showDndPicker === 'start') updateNotificationPrefs({ dndStart: time });
+        else updateNotificationPrefs({ dndEnd: time });
         setShowDndPicker(null);
       }}
       onCancel={() => setShowDndPicker(null)}
     />
-  );
-
-  // ─── Privacy View ────────────────────────────────────────────────────────
-  const renderPrivacy = () => (
-    <Animated.View entering={FadeInRight.duration(280)}>
-      <SectionLabel text="Data & Analytics" />
-      <Card>
-        <ToggleRow
-          icon={<Eye size={16} color={Colors.primary} />}
-          label="Usage Analytics"
-          subtitle="Help us improve the app with anonymous data"
-          value={analyticsEnabled}
-          onChange={setAnalyticsEnabled}
-        />
-        <ToggleRow
-          icon={<Shield size={16} color={Colors.success} />}
-          iconBg={Colors.successLight}
-          label="Crash Reports"
-          subtitle="Automatically send crash logs to our team"
-          value={crashReports}
-          onChange={setCrashReports}
-          noBorder
-        />
-      </Card>
-
-      <SectionLabel text="Account" />
-      <Card>
-        <Row
-          icon={<Lock size={16} color={Colors.primary} />}
-          label="Change Password"
-          onPress={() =>
-            Alert.alert(
-              'Change Password',
-              'A password reset link will be sent to your email.',
-              [
-                { text: 'Cancel', style: 'cancel' },
-                {
-                  text: 'Send Link',
-                  onPress: () =>
-                    Alert.alert('Email Sent', 'Check your inbox for the reset link.'),
-                },
-              ]
-            )
-          }
-        />
-        <Row
-          icon={<EyeOff size={16} color={Colors.danger} />}
-          iconBg={Colors.dangerLight}
-          label="Delete Account"
-          danger
-          noBorder
-          onPress={() =>
-            Alert.alert(
-              'Delete Account',
-              'This will permanently delete your account and all data. This cannot be undone.',
-              [
-                { text: 'Cancel', style: 'cancel' },
-                {
-                  text: 'Delete', style: 'destructive',
-                  onPress: () =>
-                    Alert.alert('Contact Support', 'Please email support@medifill.app to delete your account.'),
-                },
-              ]
-            )
-          }
-        />
-      </Card>
-    </Animated.View>
-  );
-
-  // ─── Help View ────────────────────────────────────────────────────────────
-  const renderHelp = () => (
-    <Animated.View entering={FadeInRight.duration(280)}>
-      <SectionLabel text="Support" />
-      <Card>
-        <Row
-          icon={<Mail size={16} color={Colors.primary} />}
-          label="Email Support"
-          value="We're working on it 🚧"
-          onPress={() =>
-            Alert.alert(
-              'Coming Soon',
-              "In-app support chat is coming soon. Stay tuned!",
-              [{ text: 'OK' }]
-            )
-          }
-        />
-        <Row
-          icon={<MessageCircle size={16} color={Colors.accent} />}
-          iconBg={Colors.accentLight}
-          label="Send Feedback"
-          value="We're working on it 🚧"
-          onPress={() =>
-            Alert.alert(
-              'Coming Soon',
-              "An in-app feedback form is on the way!",
-              [{ text: 'OK' }]
-            )
-          }
-        />
-        <Row
-          icon={<Star size={16} color={Colors.warning} />}
-          iconBg={Colors.warningLight}
-          label="Rate MediFill"
-          value="Enjoying the app? Leave a review!"
-          noBorder
-          onPress={() => {
-            // Opens Play Store on Android, App Store on iOS
-            const storeUrl =
-              'https://play.google.com/store/apps/details?id=com.medifill.app';
-            Linking.openURL(storeUrl).catch(() =>
-              Alert.alert('Error', 'Could not open the store. Please search “MediFill” in your app store.')
-            );
-          }}
-        />
-      </Card>
-
-      <SectionLabel text="Legal" />
-      <Card>
-        <Row
-          icon={<Shield size={16} color={Colors.textTertiary} />}
-          iconBg={Colors.surfaceSecondary}
-          label="Privacy Policy"
-          value="We're working on it 🚧"
-          onPress={() =>
-            Alert.alert(
-              'Coming Soon',
-              "Our Privacy Policy is being finalized. We'll notify you when it's live.",
-              [{ text: 'OK' }]
-            )
-          }
-        />
-        <Row
-          icon={<Info size={16} color={Colors.textTertiary} />}
-          iconBg={Colors.surfaceSecondary}
-          label="Terms of Service"
-          value="We're working on it 🚧"
-          noBorder
-          onPress={() =>
-            Alert.alert(
-              'Coming Soon',
-              "Our Terms of Service are being finalized. We'll notify you when they're live.",
-              [{ text: 'OK' }]
-            )
-          }
-        />
-      </Card>
-    </Animated.View>
-  );
-
-  // ─── App Settings View ────────────────────────────────────────────────────
-  const renderAppSettings = () => (
-    <Animated.View entering={FadeInRight.duration(280)}>
-      <SectionLabel text="Appearance" />
-      <Card>
-        <ToggleRow
-          icon={<Settings size={16} color={Colors.textTertiary} />}
-          iconBg={Colors.surfaceSecondary}
-          label="Dark Mode"
-          subtitle="Coming soon"
-          value={darkMode}
-          onChange={v => {
-            setDarkMode(v);
-            if (v) Alert.alert('Dark Mode', 'Dark mode is coming in the next update!');
-          }}
-          noBorder
-        />
-      </Card>
-
-      <SectionLabel text="Security" />
-      <Card>
-        <ToggleRow
-          icon={<Smartphone size={16} color={Colors.primary} />}
-          label="Biometric Lock"
-          subtitle="Use Face ID / fingerprint to unlock"
-          value={biometrics}
-          onChange={v => {
-            setBiometrics(v);
-            if (v) Alert.alert('Biometrics', 'Biometric authentication will be available in a future update.');
-          }}
-          noBorder
-        />
-      </Card>
-
-      <SectionLabel text="Sync" />
-      <Card>
-        <ToggleRow
-          icon={<Cloud size={16} color={Colors.primary} />}
-          label="Automatic Sync"
-          subtitle="Keep your medicines synced to the cloud"
-          value={autoSync}
-          onChange={setAutoSync}
-          noBorder
-        />
-      </Card>
-
-      <SectionLabel text="Data" />
-      <Card>
-        <Row
-          icon={<Trash2 size={16} color={Colors.danger} />}
-          iconBg={Colors.dangerLight}
-          label="Clear Local Cache"
-          danger
-          noBorder
-          onPress={() =>
-            Alert.alert(
-              'Clear Cache',
-              'This will remove cached data but keep your synced medicines.',
-              [
-                { text: 'Cancel', style: 'cancel' },
-                { text: 'Clear', style: 'destructive', onPress: () => Alert.alert('Done', 'Cache cleared.') },
-              ]
-            )
-          }
-        />
-      </Card>
-    </Animated.View>
   );
 
   // ─── Profiles View ────────────────────────────────────────────────────────
@@ -753,53 +511,15 @@ export default function ProfileScreen() {
             icon={<Bell size={16} color={Colors.warning} />}
             iconBg={Colors.warningLight}
             label="Notifications"
-            value={notifReminders ? 'On' : 'Off'}
+            value={notificationsSummary}
             onPress={() => setCurrentView('notifications')}
-          />
-          <Row
-            icon={<Shield size={16} color={Colors.accent} />}
-            iconBg={Colors.accentLight}
-            label="Privacy & Security"
-            onPress={() => setCurrentView('privacy')}
-            noBorder
-          />
-        </Card>
-      </Animated.View>
-
-      <Animated.View entering={FadeInDown.delay(220).duration(380)}>
-        <SectionLabel text="Preferences" />
-        <Card>
-          <Row
-            icon={<Settings size={16} color={Colors.textTertiary} />}
-            iconBg={Colors.surfaceSecondary}
-            label="App Settings"
-            onPress={() => setCurrentView('appSettings')}
-          />
-          <Row
-            icon={<HelpCircle size={16} color={Colors.textTertiary} />}
-            iconBg={Colors.surfaceSecondary}
-            label="Help & Support"
-            onPress={() => setCurrentView('help')}
-            noBorder
-          />
-        </Card>
-      </Animated.View>
-
-      {/* About */}
-      <Animated.View entering={FadeInDown.delay(280).duration(380)}>
-        <SectionLabel text="About" />
-        <Card>
-          <Row
-            icon={<Pill size={16} color={Colors.primary} />}
-            label="Version"
-            right={<Text style={styles.rowValue}>2.0.0</Text>}
             noBorder
           />
         </Card>
       </Animated.View>
 
       {/* Sign out */}
-      <Animated.View entering={FadeInDown.delay(340).duration(380)} style={{ marginBottom: 40 }}>
+      <Animated.View entering={FadeInDown.delay(220).duration(380)} style={{ marginBottom: 40 }}>
         <TouchableOpacity
           style={styles.signOutBtn}
           onPress={handleSignOut}
@@ -820,9 +540,6 @@ export default function ProfileScreen() {
     main: 'Profile',
     profiles: 'Manage Profiles',
     notifications: 'Notifications',
-    privacy: 'Privacy & Security',
-    help: 'Help & Support',
-    appSettings: 'App Settings',
   };
 
   return (
@@ -851,9 +568,6 @@ export default function ProfileScreen() {
         {currentView === 'main' && renderMain()}
         {currentView === 'profiles' && renderProfiles()}
         {currentView === 'notifications' && renderNotifications()}
-        {currentView === 'privacy' && renderPrivacy()}
-        {currentView === 'help' && renderHelp()}
-        {currentView === 'appSettings' && renderAppSettings()}
       </ScrollView>
 
       {/* Edit Name Modal */}
@@ -928,6 +642,11 @@ const styles = StyleSheet.create({
   },
   dndTimeBtnText: { fontSize: FontSize.md, fontWeight: '700', color: Colors.primary },
   dndTimeSep: { fontSize: 18, fontWeight: '700', color: Colors.textMuted, marginTop: 22 },
+
+  dndNote: {
+    fontSize: FontSize.xs, color: Colors.textTertiary, lineHeight: 17,
+    paddingBottom: Spacing.md, textAlign: 'center',
+  },
 
   // Top bar
   topBar: {

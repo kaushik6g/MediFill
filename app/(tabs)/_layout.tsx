@@ -1,9 +1,14 @@
 import { Tabs } from 'expo-router';
-import { Platform } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Home, PlusCircle, Calendar, MapPin, User } from 'lucide-react-native';
 import { Colors, Shadow } from '../../constants/theme';
 
 export default function TabLayout() {
+  // Size the bar from the device's real bottom inset (gesture bar / home
+  // indicator) instead of hard-coded heights, so icons never get pushed off-screen.
+  const insets = useSafeAreaInsets();
+  const bottomPad = Math.max(insets.bottom, 8);
+
   return (
     <Tabs
       screenOptions={{
@@ -12,19 +17,22 @@ export default function TabLayout() {
         tabBarStyle: {
           backgroundColor: Colors.white,
           borderTopWidth: 0,
-          paddingBottom: Platform.OS === 'ios' ? 24 : 12,
-          paddingTop: 8,
-          height: Platform.OS === 'ios' ? 88 : 68,
+          paddingBottom: bottomPad,
+          paddingTop: 6,
+          height: 64 + bottomPad,
           ...Shadow.lg,
+        },
+        tabBarItemStyle: {
+          paddingHorizontal: 0,
+          minWidth: 0,
         },
         tabBarLabelStyle: {
           fontSize: 11,
+          lineHeight: 14,
           fontWeight: '600',
           marginTop: 2,
         },
-        tabBarIconStyle: {
-          marginBottom: -2,
-        },
+        tabBarAllowFontScaling: false,
         headerShown: false,
       }}>
       <Tabs.Screen

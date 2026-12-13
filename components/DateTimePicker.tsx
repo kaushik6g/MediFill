@@ -7,6 +7,17 @@ interface DateTimePickerProps {
   mode: 'date' | 'time' | 'datetime';
   display?: 'default' | 'spinner' | 'calendar' | 'clock';
   onChange: (event: any, selectedDate?: Date) => void;
+  minimumDate?: Date;
+  maximumDate?: Date;
+}
+
+/** "YYYY-MM-DD" in LOCAL time. toISOString() is UTC, which shows the previous
+ *  day for any timezone ahead of UTC (e.g. India). */
+function toLocalYMD(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
 }
 
 const DateTimePicker: React.FC<DateTimePickerProps> = ({
@@ -14,17 +25,17 @@ const DateTimePicker: React.FC<DateTimePickerProps> = ({
   mode,
   display = 'default',
   onChange,
+  minimumDate,
+  maximumDate,
 }) => {
   if (Platform.OS === 'web') {
     // For web, use the native HTML date input
     return (
       <input
         type={mode === 'time' ? 'time' : 'date'}
-        value={
-          mode === 'time'
-            ? value.toTimeString().slice(0, 5)
-            : value.toISOString().slice(0, 10)
-        }
+        value={mode === 'time' ? value.toTimeString().slice(0, 5) : toLocalYMD(value)}
+        min={mode !== 'time' && minimumDate ? toLocalYMD(minimumDate) : undefined}
+        max={mode !== 'time' && maximumDate ? toLocalYMD(maximumDate) : undefined}
         onChange={(e) => {
           const raw = e.target.value;
           if (!raw) return;
@@ -53,6 +64,8 @@ const DateTimePicker: React.FC<DateTimePickerProps> = ({
           borderColor: '#D1D5DB',
           fontSize: 16,
           width: '100%',
+          boxSizing: 'border-box',
+          marginTop: 8,
         }}
       />
     );
@@ -65,6 +78,8 @@ const DateTimePicker: React.FC<DateTimePickerProps> = ({
       mode={mode}
       display={display}
       onChange={onChange}
+      minimumDate={minimumDate}
+      maximumDate={maximumDate}
     />
   );
 };

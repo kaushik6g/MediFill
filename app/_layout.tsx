@@ -1,5 +1,6 @@
-import { useEffect } from 'react';
-import { Stack } from 'expo-router';
+import { useEffect, useRef } from 'react';
+import { Stack, router } from 'expo-router';
+import * as Notifications from 'expo-notifications';
 import { StatusBar } from 'expo-status-bar';
 import { Platform, View, ActivityIndicator, StyleSheet } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
@@ -8,12 +9,42 @@ import { AuthProvider, useAuth } from '../context/AuthContext';
 import type { UserProfile } from '../context/AuthContext';
 import AuthScreen from './auth';
 import { Colors } from '../constants/theme';
-import { requestNotificationPermissions } from '../services/notificationService';
+import {
+  requestNotificationPermissions,
+  clearLeftoverTestNotifications,
+} from '../services/notificationService';
 
 declare global {
   interface Window {
     frameworkReady?: () => void;
   }
+}
+
+/**
+ * Tapping a notification opens the screen it names in `data.screen`
+ * (refill reminder → Pharmacy, dose reminders → Schedule). Uses the "last
+ * response" hook so it also works when the tap launched the app. Phones only;
+ * on web the service worker (public/sw.js) handles clicks.
+ */
+function NotificationTapHandler() {
+  const last = Notifications.useLastNotificationResponse();
+  const handled = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!last) return;
+    const id = `${last.notification.request.identifier}@${last.notification.date}`;
+    if (handled.current === id) return;
+    handled.current = id;
+    const screen = (last.notification.request.content.data as any)?.screen;
+    if (typeof screen === 'string' && screen.startsWith('/')) {
+      // Let the navigator mount first when the tap cold-started the app.
+      setTimeout(() => {
+        try { router.push(screen as any); } catch (e) { console.warn('Could not open', screen, e); }
+      }, 0);
+    }
+  }, [last]);
+
+  return null;
 }
 
 function AppContent() {
@@ -25,6 +56,8 @@ function AppContent() {
     }
     // Request notification permissions on app start
     requestNotificationPermissions();
+    // The test-notification button was removed; clear anything it left behind.
+    clearLeftoverTestNotifications();
   }, []);
 
   if (isLoading) {
@@ -45,6 +78,7 @@ function AppContent() {
         <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
         <Stack.Screen name="+not-found" options={{ title: 'Oops!' }} />
       </Stack>
+      {Platform.OS !== 'web' && <NotificationTapHandler />}
       <StatusBar style="auto" />
     </MedicineProvider>
   );
