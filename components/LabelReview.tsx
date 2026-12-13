@@ -25,8 +25,8 @@ export default function LabelReview({ first, retry }: { first: Angle; retry: () 
   const [busy, setBusy] = useState(false);
   const [checked, setChecked] = useState(false);
   const [expanded, setExpanded] = useState(false);
-  const { fields: detected, options } = useMemo(() => mergeAngles(angles), [angles]);
-  const data = { ...detected, ...edits };
+  const { fields: detected, options, reviewExpiry } = useMemo(() => mergeAngles(angles), [angles]);
+  const data = { ...detected, expiry: reviewExpiry, ...edits };
   const combination = data.strength.includes('+');
   const angle = angles[selected];
   const edit = (key: Field, value: string) => {
@@ -68,7 +68,18 @@ export default function LabelReview({ first, retry }: { first: Angle; retry: () 
   const [year, month] = selectedDate.split('-').map(Number);
   const monthOnly = selectedDate.length === 7;
   const expiry = monthOnly ? validDate(year, month, new Date(year, month, 0).getDate()) : selectedDate;
-  const invalid = !!data.expiry.trim() && !expiry;
+  const verifyDate = edits.expiry === undefined && options.expiry.length === 1 && !options.expiry[0].reliable;
+  const invalid = (!!data.expiry.trim() && !expiry) || verifyDate;
+  const readable = (iso: string) => {
+    const [y, m, d] = iso.split('-');
+    return [d, ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][Number(m)-1], y].filter(Boolean).join(' ');
+  };
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const expired = choices.length > 0 && choices.every(iso => {
+    const [y, m, d] = iso.split('-').map(Number);
+    return (d ? new Date(y, m - 1, d) : new Date(y, m, 0)) < today;
+  });
   const needsCheck = combination && !checked && !!data.strength.trim();
   function apply() {
     if (needsCheck || invalid) return;
@@ -138,7 +149,7 @@ export default function LabelReview({ first, retry }: { first: Angle; retry: () 
               style={styles.input} value={data[key]} autoCorrect={false}
               keyboardType={key === 'quantity' ? 'number-pad' : 'default'}
               onChangeText={value => edit(key, value)} />
-            {options[key].length > 0 && (options[key].length > 1 || !options[key][0].reliable) && (
+            {(key !== 'expiry' || (!data.expiry && options.expiry.length > 1)) && options[key].length > 0 && (options[key].length > 1 || !options[key][0].reliable) && (
               <View style={{ gap: 6, marginTop: 8 }}>
                 <Text style={styles.hint}>{options[key].length > 1
                   ? 'Readings differ. Check the pack and choose or type a value.'
@@ -159,17 +170,25 @@ export default function LabelReview({ first, retry }: { first: Angle; retry: () 
                 <Text style={[styles.link, { marginTop: 8 }]}>{checked ? '☑' : '☐'} I checked the name and strengths</Text>
               </TouchableOpacity>
             )}
+            {key === 'expiry' && expired && (
+              <Text style={{ color: Colors.danger, marginTop: 6 }}>This date has passed. Check the expiry on the package.</Text>
+            )}
+            {key === 'expiry' && verifyDate && (
+              <TouchableOpacity onPress={() => edit('expiry', data.expiry)} style={styles.option}>
+                <Text style={styles.link}>Check the label and confirm {readable(data.expiry)}</Text>
+              </TouchableOpacity>
+            )}
             {key === 'expiry' && choices.length > 1 && (
               <View style={{ marginTop: 8 }}>
-                <Text style={styles.hint}>Which expiry is printed on the label?</Text>
+                <Text style={styles.hint}>Confirm the date order on the package.</Text>
                 {choices.map(date => (
                   <TouchableOpacity key={date} onPress={() => edit('expiry', date)}>
-                    <Text style={[styles.link, { paddingVertical: 10 }]}>{date}</Text>
+                    <Text style={[styles.link, { paddingVertical: 10 }]}>{readable(date)} ({date})</Text>
                   </TouchableOpacity>
                 ))}
               </View>
             )}
-            {key === 'expiry' && expiry && !monthOnly ? <Text style={styles.hint}>Date to use: {expiry}</Text> : null}
+            {key === 'expiry' && expiry && !monthOnly ? <Text style={styles.hint}>Date to use: {readable(expiry)}</Text> : null}
             {key === 'expiry' && choices.length === 0 && invalid && <Text style={{ color: Colors.danger }}>Check the date format or clear this field.</Text>}
             {key === 'expiry' && monthOnly && expiry !== '' &&
               <Text style={styles.hint}>Only the month is shown. The form will use {expiry}, the last day of that month. Edit or clear it if needed.</Text>}

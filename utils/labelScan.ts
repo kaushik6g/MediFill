@@ -55,16 +55,25 @@ export function expiryChoices(value: string): string[] {
 }
 
 export function scannedExpiries(text: string): string[] {
-  const results = new Set<string>();
+  return [...new Set(expiryReadings(text).flatMap(r => r.dates))];
+}
+
+export function expiryReadings(text: string) {
+  const results: { raw: string; dates: string[] }[] = [];
+  text = text.replace(/(\d)\s*([./-])\s*(?=\d)/g, '$1$2')
+    .replace(/\b(exp(?:iry)?)[.,]\s*date/gi, 'EXP DATE');
   const marker = /\b(?:exp(?:iry|ires|iration|iy)?\.?(?:\s*date)?|best\s*before|use\s*(?:by|before)|bb)\s*[:.-]?\s*/gi;
   for (const match of text.matchAll(marker)) {
     const after = text.slice(match.index! + match[0].length).split('\n')[0]
       .replace(/\s+\d+\s*(?:capsules?|tablets?|tabs?|caps?|mg|ml|vials?)\b.*$/i, '')
       .replace(/[–—]/g, '-');
     const raw = after.match(/^(?:\d{1,4}(?:st|nd|rd|th)?|[a-z]{3,9})(?:[.,/ \t–—-]*(?:\d{1,4}(?:st|nd|rd|th)?|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)){1,2}(?!\d)/i)?.[0];
-    if (raw) expiryChoices(raw).forEach(date => results.add(date));
+    if (raw) {
+      const dates = expiryChoices(raw);
+      if (dates.length) results.push({ raw, dates });
+    }
   }
-  return [...results];
+  return results;
 }
 
 function unique(values: string[]) {

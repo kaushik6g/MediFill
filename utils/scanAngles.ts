@@ -1,4 +1,4 @@
-import { parseLabel, scannedExpiries } from './labelScan';
+import { parseLabel, expiryReadings } from './labelScan';
 import type { LabelFields } from './labelScan';
 
 export interface ScanLine {
@@ -22,7 +22,44 @@ const pack = /\d\s*(?:caps|tab|vial|pill|sachet)/i;
 const units = /\d\s*(?:mcg|µg|mg|g|iu|units?)/i;
 const headingNoise = /^(?:exp|batch|mfg|mfd|manufactur|marketed|warning|keep|store|directions|price|mrp|lot|use by|best before|net |pack |qty)/i;
 
-function candidates(pass: ScanPass, emit: (key: Field, value: string, support: ScanLine[]) => void) {
+const otherLabel = /\b(?:mfg|mfd|mfr|manufactur(?:ed|ing|e)|batch|lot|packed|pkd|mrp)\b/i;
+const midY = (line: ScanLine) => line.y + line.height / 2;
+
+// Compare label/value pairs within one OCR pass. OCR block order often lists
+// the entire label column before the value column.
+function distance(label: ScanLine, value: ScanLine) {
+  const h = Math.max(label.height, value.height, 0.01);
+  const row = Math.abs(midY(label) - midY(value)) / h;
+  const gap = value.x - label.x - label.width;
+  if (row <= 0.95 && gap >= -0.04 && gap < 0.55 && value.x > label.x) {
+    return row + Math.max(0, gap) * 0.6;
+  }
+  const below = (value.y - label.y) / h;
+  const alignment = Math.min(Math.abs(value.x - label.x), Math.abs(center(value) - center(label)));
+  if (below >= 0.6 && below <= 2.6 && alignment < 0.13) return 1.4 + below * 0.4 + alignment;
+  return Infinity;
+}
+
+function nearbyExpiry(label: ScanLine, lines: ScanLine[]) {
+  const direct = expiryReadings(label.text);
+  if (direct.length) return { readings: direct, support: [label] };
+  if (!/(?:exp(?:iry|ires|iration|iy)?|best\s*before|use\s*(?:by|before)|bb)[.,]?\s*(?:date)?\s*[:.-]?$/i.test(label.text)) return;
+  const owners = lines.filter(l => marker.test(l.text) || otherLabel.test(l.text));
+  const ranked = lines.flatMap(value => {
+    if (owners.includes(value)) return [];
+    const cost = distance(label, value);
+    if (!Number.isFinite(cost)) return [];
+    // A closer manufacturing or batch label wins, even if its value resembles a date.
+    if (owners.some(owner => owner !== label && distance(owner, value) <= cost + 0.06)) return [];
+    const readings = expiryReadings('EXP ' + value.text);
+    return readings.length ? [{ cost, readings, value }] : [];
+  }).sort((a, b) => a.cost - b.cost);
+  if (!ranked.length) return;
+  const best = ranked.filter(r => r.cost - ranked[0].cost < 0.12);
+  return { readings: best.flatMap(r => r.readings), support: [label, ...best.map(r => r.value)] };
+}
+
+function candidates(pass: ScanPass, emit: (key: Field, value: string, support: ScanLine[], raw?: string) => void) {
   const lines = pass.lines.filter(l => l.width > 0 && l.height > 0 && l.text.trim())
     .slice().sort((a, b) => a.y - b.y || a.x - b.x);
   if (!lines.length) return;
@@ -55,26 +92,20 @@ function candidates(pass: ScanPass, emit: (key: Field, value: string, support: S
     const logo = l.text.match(/^\s*&\s+([a-z][a-z .'-]{2,38})$/i);
     if (logo) emit('manufacturer', logo[1], []);
     if (!marker.test(l.text)) continue;
-    let support = [l];
-    let dates = scannedExpiries(l.text);
-    if (!dates.length && /(?:exp(?:iry|ires|iration|iy)?|best\s*before|use\s*(?:by|before)|bb)\.?\s*(?:date)?\s*[:.-]?$/i.test(l.text)) {
-      // Link a detached date only to the nearest value on the right or directly below.
-      const nearby = lines.filter(n => n !== l && /^(?:\d|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)/i.test(n.text) &&
-        ((Math.abs(n.y - l.y) < l.height * 0.65 && n.x >= l.x + l.width * 0.8 && n.x - l.x - l.width < 0.18) ||
-         (n.y > l.y && n.y - l.y < l.height * 2.3 && Math.abs(n.x - l.x) < 0.11)));
-      if (nearby.length === 1) {
-        support = [l, nearby[0]];
-        dates = scannedExpiries('EXP ' + nearby[0].text);
-      }
+    const found = nearbyExpiry(l, lines);
+    if (!found) continue;
+    for (const { raw, dates } of found.readings) {
+      for (const date of dates) emit('expiry', date, found.support, raw);
     }
-    for (const date of dates) emit('expiry', date, dates.length > 1 ? [] : support);
   }
 }
 
 export function mergeAngles(angles: Angle[]) {
+  const printed = new Set<string>();
   const options: Record<Field, Option[]> = { name: [], strength: [], quantity: [], expiry: [], manufacturer: [] };
   const fields: LabelFields = { name: '', strength: '', quantity: '', expiry: '', manufacturer: '' };
-  angles.forEach((angle, index) => angle.passes.forEach(pass => candidates(pass, (key, value, lines) => {
+  angles.forEach((angle, index) => angle.passes.forEach(pass => candidates(pass, (key, value, lines, raw) => {
+    if (key === 'expiry' && raw) printed.add(raw);
     if (!value) return;
     const list = options[key];
     const norm = (s: string) => s.toLowerCase().replace(/\s+/g, ' ').trim();
@@ -90,5 +121,9 @@ export function mergeAngles(angles: Angle[]) {
     const list = options[key];
     if (list.length === 1 && list[0].reliable) fields[key] = list[0].value;
   }
-  return { fields, options };
+  // Keep the printed order on screen until the user resolves ambiguous dates.
+  const reviewExpiry = options.expiry.length === 1 ? options.expiry[0].value :
+    printed.size === 1 ? [...printed][0] : '';
+  if (options.expiry.length > 1) options.expiry.forEach(option => { option.reliable = false; });
+  return { fields, options, reviewExpiry };
 }

@@ -54,3 +54,36 @@ test('a distant date, a date on another photo and ambiguous dates do not autofil
   assert.equal(choices.fields.expiry, '');
   assert.equal(choices.options.expiry.length, 2);
 });
+
+test('the expiry review preserves ambiguous print beside the correct row, even in column order', () => {
+  const p = photo(
+    line('Batch No.', .18, {x:.05,width:.28,height:.14}),
+    line('Mfg.Date', .45, {x:.05,width:.27,height:.15}),
+    line('Exp.Date', .71, {x:.06,width:.26,height:.13}),
+    line('123456', .27, {x:.38,width:.34,height:.14}),
+    line('09/07/2024', .48, {x:.39,width:.57,height:.17}),
+    line('08 / 07 / 2029', .70, {x:.39,width:.57,height:.15}));
+  const result = mergeAngles([p]);
+  assert.equal(result.reviewExpiry, '08/07/2029');
+  assert.equal(result.fields.expiry, '');
+  assert.deepEqual(result.options.expiry.map(item => item.value), ['2029-07-08','2029-08-07']);
+  p.passes[0].lines.pop();
+  assert.equal(mergeAngles([p]).reviewExpiry, '');
+});
+
+test('nearest heading prevents borrowing a nearby manufacturing or batch value', () => {
+  for (const heading of ['MFG.', 'Batch No.', 'PKD']) {
+    const p = photo(line('Exp.Date', .1, {x:.05,width:.16}),
+      line(heading, .17, {x:.05,width:.16}), line('12/2030', .15, {x:.52,width:.28}));
+    assert.equal(mergeAngles([p]).reviewExpiry, '');
+  }
+});
+
+test('a distant right-hand column and OCR punctuation still produce a date for confirmation', () => {
+  const p = photo(line('Exp,Date', .4, {x:.06,width:.2}),
+    line('28/02/2029', .42, {x:.62,width:.33,confidence:-1}));
+  const result = mergeAngles([p]);
+  assert.equal(result.fields.expiry, '');
+  assert.equal(result.reviewExpiry, '2029-02-28');
+  assert.equal(result.options.expiry[0].reliable, false);
+});
