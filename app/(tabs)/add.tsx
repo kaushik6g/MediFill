@@ -38,7 +38,6 @@ import {
   digitsOnly,
   validateExpiry,
   parseLocalDate,
-  maxExpiryDate,
 } from '../../utils/medicineValidation';
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -542,7 +541,6 @@ export default function AddMedicineScreen() {
                   mode="date"
                   display="default"
                   minimumDate={new Date()}
-                  maximumDate={maxExpiryDate()}
                   onChange={(_event, selectedDate) => {
                     setShowDatePicker(false);
                     touch('expiry');

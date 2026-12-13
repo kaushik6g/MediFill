@@ -4,29 +4,35 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { router } from 'expo-router';
 import { Check, RotateCcw, X } from 'lucide-react-native';
 import { Colors } from '../constants/theme';
-import { LabelFields, parseLabel, validDate } from '../utils/labelScan';
+import { LabelFields, parseLabel, validDate, expiryChoices, scannedExpiries } from '../utils/labelScan';
 
 const fields: [keyof LabelFields, string, string][] = [
   ['name', 'Medicine name', 'Check the printed name'],
   ['strength', 'Printed strength', 'e.g. 500 mg'],
   ['quantity', 'Pack quantity', 'Count of individual units'],
-  ['expiry', 'Expiry date', 'YYYY-MM or YYYY-MM-DD'],
-  ['batch', 'Batch number · optional', 'Leave blank to omit'],
+  ['expiry', 'Expiry date', 'e.g. Dec 2028, 31/12/28 or 2028-12-31'],
   ['manufacturer', 'Manufacturer · optional', 'Leave blank to omit'],
 ];
 
 export default function LabelReview({ uri, text, retry }: { uri: string; text: string; retry: () => void }) {
-  const [data, setData] = useState(() => parseLabel(text));
+  const [scan] = useState(() => parseLabel(text));
+  const [data, setData] = useState(scan);
+  const [checked, setChecked] = useState(false);
+  const combination = scan.strength.includes(' + ');
+  // An isolated logo is only a suggestion. It can also identify a distributor.
+  const logo = text.split(/\r?\n/).map(line => line.match(/^\s*&\s+([a-z][a-z .'-]{2,38})$/i)?.[1]).find(Boolean);
   const [expanded, setExpanded] = useState(false);
-  const [year, month, day] = data.expiry.split('-').map(Number);
-  const monthOnly = /^\d{4}-\d{2}$/.test(data.expiry);
-  const expiry = monthOnly ? validDate(year, month, new Date(year, month, 0).getDate())
-    : /^\d{4}-\d{2}-\d{2}$/.test(data.expiry) ? validDate(year, month, day) : '';
-  const invalid = !!data.expiry && !expiry;
-
+  const [detectedDates] = useState(() => scannedExpiries(text));
+  const choices = data.expiry.trim() ? expiryChoices(data.expiry) : detectedDates;
+  const selectedDate = data.expiry.trim() && choices.length === 1 ? choices[0] : '';
+  const [year, month] = selectedDate.split('-').map(Number);
+  const monthOnly = selectedDate.length === 7;
+  const expiry = monthOnly ? validDate(year, month, new Date(year, month, 0).getDate()) : selectedDate;
+  const invalid = !!data.expiry.trim() && !expiry;
+  const needsCheck = combination && !checked && !!data.strength.trim();
   function apply() {
-    const extra = [data.batch.trim() && 'Batch: ' + data.batch.trim(),
-      data.manufacturer.trim() && 'Manufacturer: ' + data.manufacturer.trim()].filter(Boolean).join('\n');
+    if (needsCheck || invalid) return;
+    const extra = data.manufacturer.trim() ? 'Manufacturer: ' + data.manufacturer.trim() : '';
     router.navigate({ pathname: '/(tabs)/add', params: {
       ocrName: data.name.trim(), ocrDosage: data.strength.trim(), ocrQuantity: data.quantity,
       ocrExpiry: expiry, ocrNotes: extra, scanId: String(Date.now()),
@@ -54,14 +60,41 @@ export default function LabelReview({ uri, text, retry }: { uri: string; text: s
             <TextInput accessibilityLabel={label} placeholder={placeholder} placeholderTextColor={Colors.textMuted}
               style={styles.input} value={data[key]} autoCorrect={false}
               keyboardType={key === 'quantity' ? 'number-pad' : 'default'}
-              onChangeText={value => setData(prev => ({ ...prev, [key]: key === 'quantity' ? value.replace(/\D/g, '') : value }))} />
-            {key === 'expiry' && invalid && <Text style={{ color: Colors.danger }}>Check the date format or clear this field.</Text>}
+              onChangeText={value => {
+                if (key === 'strength' || key === 'name') setChecked(false);
+                setData(prev => ({ ...prev, [key]: key === 'quantity' ? value.replace(/\D/g, '') : value }));
+              }} />
+            {key === 'strength' && combination && !!data.strength.trim() && (
+              <TouchableOpacity accessibilityRole="checkbox" accessibilityState={{ checked }}
+                onPress={() => setChecked(value => !value)}
+                style={{ marginTop: 10, padding: 12, borderRadius: 12, backgroundColor: checked ? Colors.primaryLight : Colors.warningLight }}>
+                <Text style={styles.hint}>The scanner grouped multiple strengths. Compare each number, unit and separator with the photo. Clear this field if unsure.</Text>
+                <Text style={[styles.link, { marginTop: 8 }]}>{checked ? '☑' : '☐'} I checked the name and strengths</Text>
+              </TouchableOpacity>
+            )}
+            {key === 'manufacturer' && !data.manufacturer && logo && (
+              <TouchableOpacity onPress={() => setData(prev => ({ ...prev, manufacturer: logo.trim() }))}>
+                <Text style={[styles.link, { paddingVertical: 10 }]}>Use “{logo.trim()}” if it’s the manufacturer</Text>
+              </TouchableOpacity>
+            )}
+            {key === 'expiry' && choices.length > 1 && (
+              <View style={{ marginTop: 8 }}>
+                <Text style={styles.hint}>Which expiry is printed on the label?</Text>
+                {choices.map(date => (
+                  <TouchableOpacity key={date} onPress={() => setData(prev => ({ ...prev, expiry: date }))}>
+                    <Text style={[styles.link, { paddingVertical: 10 }]}>{date}</Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+            )}
+            {key === 'expiry' && expiry && !monthOnly ? <Text style={styles.hint}>Date to use: {expiry}</Text> : null}
+            {key === 'expiry' && choices.length === 0 && invalid && <Text style={{ color: Colors.danger }}>Check the date format or clear this field.</Text>}
             {key === 'expiry' && monthOnly && expiry !== '' &&
               <Text style={styles.hint}>Only the month is shown. The form will use {expiry}, the last day of that month. Edit or clear it if needed.</Text>}
           </View>
         ))}
-        <Text style={styles.hint}>Batch and manufacturer go into Notes. Applying these fields replaces the current medicine details. Nothing is saved until you confirm on the Add screen.</Text>
-        <TouchableOpacity disabled={invalid} style={[styles.apply, invalid && { opacity: 0.4 }]} onPress={apply}>
+        <Text style={styles.hint}>The manufacturer goes into Notes. Applying these fields replaces the current medicine details. Nothing is saved until you confirm on the Add screen.</Text>
+        <TouchableOpacity disabled={invalid || needsCheck} style={[styles.apply, (invalid || needsCheck) && { opacity: 0.4 }]} onPress={apply}>
           <Check color="white" size={20} /><Text style={{ color: 'white', fontWeight: '700', fontSize: 16 }}>Use reviewed details</Text>
         </TouchableOpacity>
         <TouchableOpacity style={styles.retry} onPress={retry}>
