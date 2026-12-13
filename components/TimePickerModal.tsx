@@ -59,9 +59,15 @@ export default function TimePickerModal({
   const incrementHour = () => setHour12(h => (h % 12) + 1);
   const decrementHour = () => setHour12(h => h === 1 ? 12 : h - 1);
 
-  const minuteIndex = MINUTE_STEPS.indexOf(minute);
-  const incrementMinute = () => setMinute(MINUTE_STEPS[(minuteIndex + 1) % MINUTE_STEPS.length]);
-  const decrementMinute = () => setMinute(MINUTE_STEPS[(minuteIndex - 1 + MINUTE_STEPS.length) % MINUTE_STEPS.length]);
+  // Functional updates so quick repeated taps each count (they used to read a
+  // stale minute and two fast taps only moved one step).
+  const stepMinute = (dir: 1 | -1) =>
+    setMinute(m => {
+      const i = Math.max(0, MINUTE_STEPS.indexOf(m));
+      return MINUTE_STEPS[(i + dir + MINUTE_STEPS.length) % MINUTE_STEPS.length];
+    });
+  const incrementMinute = () => stepMinute(1);
+  const decrementMinute = () => stepMinute(-1);
 
   const handleConfirm = () => {
     // Convert back to 24-hour HH:MM

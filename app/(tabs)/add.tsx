@@ -26,10 +26,20 @@ import {
 } from 'lucide-react-native';
 import { useMedicineContext } from '../../context/MedicineContext';
 import { router, useLocalSearchParams } from 'expo-router';
-import * as ImagePicker from 'expo-image-picker';
 import DateTimePicker from '../../components/DateTimePicker';
 import TimePickerModal from '../../components/TimePickerModal';
 import { Colors, Spacing, FontSize, BorderRadius, Shadow } from '../../constants/theme';
+import {
+  validateName,
+  normalizeName,
+  checkDuplicate,
+  validateTotalQuantity,
+  validateCurrentQuantity,
+  digitsOnly,
+  validateExpiry,
+  parseLocalDate,
+  maxExpiryDate,
+} from '../../utils/medicineValidation';
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 const FREQUENCY_OPTIONS = [
@@ -71,29 +81,34 @@ function Field({
   required,
   error,
   errorMsg,
+  warning,
+  style,
   children,
 }: {
   label: string;
   required?: boolean;
   error?: boolean;
   errorMsg?: string;
+  warning?: string;
+  style?: any;
   children: React.ReactNode;
 }) {
   return (
-    <View style={styles.field}>
+    <View style={[styles.field, style]}>
       <Text style={styles.fieldLabel}>
         {label}
         {required && <Text style={styles.required}> *</Text>}
       </Text>
       {children}
-      {error && errorMsg && <Text style={styles.errorText}>⚠ {errorMsg}</Text>}
+      {error && errorMsg ? <Text style={styles.errorText}>⚠ {errorMsg}</Text> : null}
+      {!error && warning ? <Text style={styles.warningText}>ⓘ {warning}</Text> : null}
     </View>
   );
 }
 
 // ── Main Screen ───────────────────────────────────────────────────────────────
 export default function AddMedicineScreen() {
-  const { addMedicine } = useMedicineContext();
+  const { addMedicine, medicines } = useMedicineContext();
   const params = useLocalSearchParams<{
     ocrName?: string;
     ocrDosage?: string;
@@ -107,34 +122,68 @@ export default function AddMedicineScreen() {
   const [frequency, setFrequency] = useState('');
   const [totalQuantity, setTotalQuantity] = useState('');
   const [currentQuantity, setCurrentQuantity] = useState('');
-  const [expiryDate, setExpiryDate] = useState(new Date());
+  const [expiryDate, setExpiryDate] = useState<Date | null>(null);
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [notes, setNotes] = useState('');
   const [timesToTake, setTimesToTake] = useState<string[]>(['08:00']);
   const [showTimePicker, setShowTimePicker] = useState(false);
   const [currentTimeIndex, setCurrentTimeIndex] = useState(0);
-  const [errors, setErrors] = useState({
-    name: false,
-    dosage: false,
-    frequency: false,
-    totalQuantity: false,
-    currentQuantity: false,
-    expiryDate: false,
+  // Errors show once a field has been touched, or for every field after Submit.
+  type FieldKey = 'name' | 'dosage' | 'frequency' | 'totalQuantity' | 'currentQuantity' | 'expiry';
+  const [touched, setTouched] = useState<Record<FieldKey, boolean>>({
+    name: false, dosage: false, frequency: false, totalQuantity: false, currentQuantity: false, expiry: false,
   });
+  const [submitted, setSubmitted] = useState(false);
+  // Has the user typed in "Current Qty" themselves? Until then it mirrors the total.
+  const [currentEdited, setCurrentEdited] = useState(false);
+  const touch = (k: FieldKey) => setTouched(t => (t[k] ? t : { ...t, [k]: true }));
+
+  // ── Live validation (recomputed as the user types) ────────────────────────
+  const duplicate = checkDuplicate(name, dosage, medicines);
+  const expiryCheck = validateExpiry(expiryDate);
+  const fieldErrors: Record<FieldKey, string> = {
+    name: validateName(name) || duplicate.error,
+    dosage: dosage.trim() ? '' : 'Enter the dosage (e.g. 500mg)',
+    frequency: frequency ? '' : 'Please select a frequency',
+    totalQuantity: validateTotalQuantity(totalQuantity),
+    currentQuantity: validateCurrentQuantity(currentQuantity, totalQuantity),
+    expiry: expiryCheck.error,
+  };
+  const shown = (k: FieldKey) => (touched[k] || submitted ? fieldErrors[k] : '');
+  const errors = {
+    name: !!shown('name'),
+    dosage: !!shown('dosage'),
+    frequency: !!shown('frequency'),
+    totalQuantity: !!shown('totalQuantity'),
+    // "More than the total" shows as soon as both boxes have a value.
+    currentQuantity:
+      !!shown('currentQuantity') ||
+      (!!currentQuantity && !!totalQuantity && !!fieldErrors.currentQuantity),
+    // A picked date that's already passed is flagged immediately.
+    expiry: !!shown('expiry') || (!!expiryDate && !!fieldErrors.expiry),
+  };
+  const errorCount = Object.values(fieldErrors).filter(Boolean).length;
+
+  // Typing a total fills "current" too, until the user edits current themselves.
+  const handleTotalChange = (text: string) => {
+    const v = digitsOnly(text);
+    setTotalQuantity(v);
+    if (!currentEdited) setCurrentQuantity(v);
+  };
 
   // ── Apply OCR params (unchanged) ──────────────────────────────────────────
   useEffect(() => {
-    if (params.ocrName) setName(params.ocrName);
-    if (params.ocrDosage) setDosage(params.ocrDosage);
+    // Scanned values can be wrong, so show their validation straight away.
+    if (params.ocrName) { setName(params.ocrName); touch('name'); }
+    if (params.ocrDosage) { setDosage(params.ocrDosage); touch('dosage'); }
     if (params.ocrQuantity) {
-      setTotalQuantity(params.ocrQuantity);
-      setCurrentQuantity(params.ocrQuantity);
+      setTotalQuantity(digitsOnly(params.ocrQuantity));
+      setCurrentQuantity(digitsOnly(params.ocrQuantity));
+      touch('totalQuantity');
     }
     if (params.ocrExpiry) {
-      try {
-        const date = new Date(params.ocrExpiry);
-        if (!isNaN(date.getTime())) setExpiryDate(date);
-      } catch (_) {}
+      const date = parseLocalDate(params.ocrExpiry);
+      if (date) { setExpiryDate(date); touch('expiry'); }
     }
     if (params.ocrRawText) {
       setNotes(`Scanned text:\n${params.ocrRawText}`);
@@ -144,50 +193,10 @@ export default function AddMedicineScreen() {
   // ── Scan / image handlers (unchanged) ─────────────────────────────────────
   const handleScanMedicine = () => router.push('/camera');
 
-  const handleImagePick = async () => {
-    if (Platform.OS !== 'web') {
-      const { status } = await ImagePicker.requestCameraPermissionsAsync();
-      if (status !== 'granted') {
-        alert('Sorry, we need camera permissions to make this work!');
-        return;
-      }
-    }
-    try {
-      if (Platform.OS === 'web') {
-        const result = await ImagePicker.launchImageLibraryAsync({
-          mediaTypes: ImagePicker.MediaTypeOptions.Images,
-          quality: 0.8,
-        });
-        if (!result.canceled) {
-          Alert.alert(
-            'Image Selected',
-            'OCR processing is available on mobile devices. Please enter details manually on web.',
-            [{ text: 'OK' }]
-          );
-        }
-        return;
-      }
-      handleScanMedicine();
-    } catch (error) {
-      Alert.alert('Error', 'There was an error. Please try again.');
-    }
-  };
 
-  // ── Validation (unchanged) ─────────────────────────────────────────────────
   const validateForm = () => {
-    const newErrors = {
-      name: !name.trim(),
-      dosage: !dosage.trim(),
-      frequency: !frequency.trim(),
-      totalQuantity: !totalQuantity.trim() || isNaN(Number(totalQuantity)),
-      currentQuantity:
-        !currentQuantity.trim() ||
-        isNaN(Number(currentQuantity)) ||
-        Number(currentQuantity) > Number(totalQuantity),
-      expiryDate: false,
-    };
-    setErrors(newErrors);
-    return !Object.values(newErrors).some(Boolean);
+    setSubmitted(true);
+    return errorCount === 0;
   };
 
   // ── Time helpers (unchanged) ───────────────────────────────────────────────
@@ -213,12 +222,12 @@ export default function AddMedicineScreen() {
     if (!validateForm()) return;
     const newMedicine = {
       id: Date.now().toString(),
-      name,
-      dosage,
+      name: normalizeName(name),
+      dosage: dosage.trim(),
       frequency,
       totalQuantity: Number(totalQuantity),
       currentQuantity: Number(currentQuantity),
-      expiryDate: expiryDate.toISOString(),
+      expiryDate: (expiryDate as Date).toISOString(),
       notes,
       timeToTake: timesToTake,
       createdAt: new Date().toISOString(),
@@ -240,15 +249,17 @@ export default function AddMedicineScreen() {
     setFrequency('');
     setTotalQuantity('');
     setCurrentQuantity('');
-    setExpiryDate(new Date());
+    setExpiryDate(null);
     setNotes('');
     setTimesToTake(['08:00']);
-    setErrors({ name: false, dosage: false, frequency: false, totalQuantity: false, currentQuantity: false, expiryDate: false });
+    setTouched({ name: false, dosage: false, frequency: false, totalQuantity: false, currentQuantity: false, expiry: false });
+    setSubmitted(false);
+    setCurrentEdited(false);
   };
 
   // ── Progress indicator ─────────────────────────────────────────────────────
-  const filledCount = [name, dosage, frequency, totalQuantity, currentQuantity].filter(Boolean).length;
-  const progress = filledCount / 5;
+  const filledCount = [name, dosage, frequency, totalQuantity, currentQuantity, expiryDate].filter(Boolean).length;
+  const progress = filledCount / 6;
 
   // ── Format HH:MM → "H:MM AM/PM" for display ───────────────────────────────
   const formatDisplayTime = (t: string) => {
@@ -315,7 +326,13 @@ export default function AddMedicineScreen() {
             icon={<Pill size={16} color={Colors.primary} />}
             delay={160}
           >
-            <Field label="Medicine Name" required error={errors.name} errorMsg="Medicine name is required">
+            <Field
+              label="Medicine Name"
+              required
+              error={errors.name}
+              errorMsg={fieldErrors.name}
+              warning={name.trim() ? duplicate.warning : ''}
+            >
               <View style={[styles.inputRow, errors.name && styles.inputRowError]}>
                 <Pill size={16} color={errors.name ? Colors.danger : Colors.textTertiary} />
                 <TextInput
@@ -323,12 +340,16 @@ export default function AddMedicineScreen() {
                   placeholder="e.g., Paracetamol, Amoxicillin"
                   placeholderTextColor={Colors.textMuted}
                   value={name}
-                  onChangeText={setName}
+                  onChangeText={t => { setName(t); if (t.trim().length >= 2) touch('name'); }}
+                  onBlur={() => { touch('name'); setName(n => normalizeName(n)); }}
+                  autoCapitalize="words"
+                  autoCorrect={false}
+                  maxLength={80}
                 />
               </View>
             </Field>
 
-            <Field label="Dosage" required error={errors.dosage} errorMsg="Dosage is required">
+            <Field label="Dosage" required error={errors.dosage} errorMsg={fieldErrors.dosage}>
               <View style={[styles.inputRow, errors.dosage && styles.inputRowError]}>
                 <TextInput
                   style={[styles.input, { paddingLeft: 0 }]}
@@ -336,6 +357,8 @@ export default function AddMedicineScreen() {
                   placeholderTextColor={Colors.textMuted}
                   value={dosage}
                   onChangeText={setDosage}
+                  onBlur={() => touch('dosage')}
+                  maxLength={30}
                 />
               </View>
             </Field>
@@ -348,13 +371,13 @@ export default function AddMedicineScreen() {
             delay={220}
           >
             {/* Frequency pills */}
-            <Field label="Frequency" required error={errors.frequency} errorMsg="Please select a frequency">
+            <Field label="Frequency" required error={errors.frequency} errorMsg={fieldErrors.frequency}>
               <View style={styles.pillGrid}>
                 {FREQUENCY_OPTIONS.map(opt => (
                   <TouchableOpacity
                     key={opt}
                     style={[styles.freqPill, frequency === opt && styles.freqPillActive]}
-                    onPress={() => setFrequency(opt)}
+                    onPress={() => { setFrequency(opt); touch('frequency'); }}
                     activeOpacity={0.75}
                   >
                     <Text style={[styles.freqPillText, frequency === opt && styles.freqPillTextActive]}>
@@ -408,7 +431,8 @@ export default function AddMedicineScreen() {
                 label="Total Qty"
                 required
                 error={errors.totalQuantity}
-                errorMsg="Required"
+                errorMsg={fieldErrors.totalQuantity}
+                style={styles.qtyField}
               >
                 <View style={[styles.inputRow, errors.totalQuantity && styles.inputRowError]}>
                   <Package size={16} color={errors.totalQuantity ? Colors.danger : Colors.textTertiary} />
@@ -417,8 +441,10 @@ export default function AddMedicineScreen() {
                     placeholder="30"
                     placeholderTextColor={Colors.textMuted}
                     value={totalQuantity}
-                    onChangeText={setTotalQuantity}
-                    keyboardType="numeric"
+                    onChangeText={handleTotalChange}
+                    onBlur={() => touch('totalQuantity')}
+                    keyboardType="number-pad"
+                    maxLength={5}
                   />
                 </View>
               </Field>
@@ -427,7 +453,8 @@ export default function AddMedicineScreen() {
                 label="Current Qty"
                 required
                 error={errors.currentQuantity}
-                errorMsg="Must be ≤ total"
+                errorMsg={fieldErrors.currentQuantity}
+                style={styles.qtyField}
               >
                 <View style={[styles.inputRow, errors.currentQuantity && styles.inputRowError]}>
                   <Package size={16} color={errors.currentQuantity ? Colors.danger : Colors.textTertiary} />
@@ -436,15 +463,17 @@ export default function AddMedicineScreen() {
                     placeholder="28"
                     placeholderTextColor={Colors.textMuted}
                     value={currentQuantity}
-                    onChangeText={setCurrentQuantity}
-                    keyboardType="numeric"
+                    onChangeText={t => { setCurrentQuantity(digitsOnly(t)); setCurrentEdited(true); touch('currentQuantity'); }}
+                    onBlur={() => touch('currentQuantity')}
+                    keyboardType="number-pad"
+                    maxLength={5}
                   />
                 </View>
               </Field>
             </View>
 
             {/* Stock bar preview */}
-            {totalQuantity && currentQuantity && !isNaN(Number(totalQuantity)) && !isNaN(Number(currentQuantity)) && (
+            {!fieldErrors.totalQuantity && !fieldErrors.currentQuantity && (
               <View style={styles.stockPreview}>
                 <Text style={styles.stockPreviewLabel}>
                   Stock level: {Math.round((Number(currentQuantity) / Number(totalQuantity)) * 100)}%
@@ -468,23 +497,39 @@ export default function AddMedicineScreen() {
               </View>
             )}
 
-            <Field label="Expiry Date" required>
+            <Field
+              label="Expiry Date"
+              required
+              error={errors.expiry}
+              errorMsg={fieldErrors.expiry}
+              warning={expiryCheck.warning}
+            >
               <TouchableOpacity
-                style={styles.inputRow}
+                style={[styles.inputRow, errors.expiry && styles.inputRowError]}
                 onPress={() => setShowDatePicker(true)}
               >
-                <Calendar size={16} color={Colors.primary} />
-                <Text style={[styles.input, { color: Colors.textPrimary, paddingVertical: Spacing.md }]}>
-                  {expiryDate.toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' })}
+                <Calendar size={16} color={errors.expiry ? Colors.danger : Colors.primary} />
+                <Text
+                  style={[
+                    styles.input,
+                    { paddingVertical: Spacing.md, color: expiryDate ? Colors.textPrimary : Colors.textMuted },
+                  ]}
+                >
+                  {expiryDate
+                    ? expiryDate.toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' })
+                    : 'Select expiry date (printed on the pack)'}
                 </Text>
               </TouchableOpacity>
               {showDatePicker && (
                 <DateTimePicker
-                  value={expiryDate}
+                  value={expiryDate ?? new Date()}
                   mode="date"
                   display="default"
+                  minimumDate={new Date()}
+                  maximumDate={maxExpiryDate()}
                   onChange={(_event, selectedDate) => {
                     setShowDatePicker(false);
+                    touch('expiry');
                     if (selectedDate) setExpiryDate(selectedDate);
                   }}
                 />
@@ -512,6 +557,11 @@ export default function AddMedicineScreen() {
 
           {/* ── Submit ── */}
           <Animated.View entering={FadeInUp.delay(400).duration(400)} style={styles.submitWrap}>
+            {submitted && errorCount > 0 && (
+              <Text style={styles.submitError}>
+                ⚠ Fix {errorCount} highlighted field{errorCount > 1 ? 's' : ''} above before adding.
+              </Text>
+            )}
             <TouchableOpacity style={styles.submitButton} onPress={handleSubmit} activeOpacity={0.85}>
               <Pill size={20} color={Colors.white} />
               <Text style={styles.submitText}>Add Medicine</Text>
@@ -614,7 +664,8 @@ const styles = StyleSheet.create({
   field: { marginBottom: Spacing.lg },
   fieldLabel: { fontSize: FontSize.xs, fontWeight: '600', color: Colors.textTertiary, marginBottom: Spacing.sm, textTransform: 'uppercase', letterSpacing: 0.5 },
   required: { color: Colors.danger },
-  errorText: { fontSize: FontSize.xs, color: Colors.danger, marginTop: 4 },
+  errorText: { fontSize: FontSize.xs, color: Colors.danger, marginTop: 4, lineHeight: 16 },
+  warningText: { fontSize: FontSize.xs, color: Colors.warning, marginTop: 4, lineHeight: 16 },
 
   // Input row
   inputRow: {
@@ -675,6 +726,8 @@ const styles = StyleSheet.create({
   // Quantity row
   qtyRow: { flexDirection: 'row', gap: Spacing.md },
   qtyDivider: { width: 1, backgroundColor: Colors.borderLight, marginTop: 22 },
+  // Each half takes equal width and lets long error messages wrap inside it
+  qtyField: { flex: 1, minWidth: 0 },
 
   // Stock preview
   stockPreview: { marginBottom: Spacing.lg },
@@ -697,6 +750,10 @@ const styles = StyleSheet.create({
 
   // Submit
   submitWrap: { marginTop: Spacing.sm },
+  submitError: {
+    fontSize: FontSize.sm, fontWeight: '600', color: Colors.danger,
+    textAlign: 'center', marginBottom: Spacing.md,
+  },
   submitButton: {
     flexDirection: 'row',
     backgroundColor: Colors.primary,

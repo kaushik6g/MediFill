@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { findInteractionsForMedicine, MEDICINE_INTERACTIONS } from '../constants/interactions';
 import type { UserProfile } from './AuthContext';
@@ -8,10 +8,28 @@ import {
   deleteMedicineFromCloud,
   subscribeMedicines,
 } from '../services/firestoreSync';
+import { Platform } from 'react-native';
 import {
-  scheduleMedicineReminders,
-  cancelMedicineReminders,
+  syncMedicineReminders,
+  primeNotifications,
+  sendInstantNotification,
+  localDateKey,
+  isDoseDay,
+  doseKey,
+  followUpTimesFor,
+  followUpMessage,
+  formatTime12,
+  FOLLOW_UP_INTERVAL_MIN,
+  LOW_STOCK_PERCENT,
+  notificationForTake,
 } from '../services/notificationService';
+import {
+  NotificationPrefs,
+  DEFAULT_PREFS,
+  loadPrefs,
+  savePrefs,
+  alertTypeEnabled,
+} from '../services/notificationPrefs';
 
 export interface Medicine {
   id: string;
@@ -56,6 +74,14 @@ interface MedicineContextType {
   deleteMedicine: (id: string) => Promise<void>;
   loadMedicines: () => Promise<void>;
   markAlertAsRead: (id: string) => Promise<void>;
+  markAllAlertsAsRead: () => Promise<void>;
+  dismissAlert: (id: string) => Promise<void>;
+  notificationPrefs: NotificationPrefs;
+  /** Doses marked taken today: { "<medicineId>|<HH:MM>": takenAt ISO ('' = un-marked) } */
+  takenToday: Record<string, string>;
+  loadTakenForDate: (date: Date) => Promise<Record<string, string>>;
+  setDoseTaken: (medicine: Medicine, time: string, date: Date, taken: boolean) => Promise<Record<string, string>>;
+  updateNotificationPrefs: (changes: Partial<NotificationPrefs>) => Promise<void>;
   getInteractionAlerts: () => Alert[];
   getExpiryAlerts: () => Alert[];
   getStockAlerts: () => Alert[];
@@ -83,6 +109,30 @@ function profileToUser(profile: UserProfile): User {
 const medicinesKey = (profileId: string) => `medicines_${profileId}`;
 const alertsKey    = (profileId: string) => `alerts_${profileId}`;
 const alertIdsKey  = (profileId: string) => `processedAlertIds_${profileId}`;
+const takenKey     = (profileId: string, dateKey: string) => `taken_${profileId}_${dateKey}`;
+
+/**
+ * Read the taken-doses record for one profile and LOCAL date. Also merges the
+ * old Schedule-screen format (`schedule_taken_<date>` with keys
+ * "<medId>-<HH:MM>-<date>"), which was keyed by UTC date and not per profile.
+ */
+async function readTaken(profileId: string, dateKey: string): Promise<Record<string, string>> {
+  const map: Record<string, string> = {};
+  try {
+    const legacy = await AsyncStorage.getItem(`schedule_taken_${dateKey}`);
+    if (legacy) {
+      for (const [k, v] of Object.entries(JSON.parse(legacy) as Record<string, boolean>)) {
+        const m = /^(.*)-(\d{1,2}:\d{2})-\d{4}-\d{2}-\d{2}$/.exec(k);
+        if (v && m) map[`${m[1]}|${m[2]}`] = 'legacy';
+      }
+    }
+    const stored = await AsyncStorage.getItem(takenKey(profileId, dateKey));
+    if (stored) Object.assign(map, JSON.parse(stored));
+  } catch (e) {
+    console.warn('Could not read taken doses:', e);
+  }
+  return map;
+}
 
 const MedicineContext = createContext<MedicineContextType | undefined>(undefined);
 
@@ -102,8 +152,33 @@ export const MedicineProvider: React.FC<{
   const [users, setUsers] = useState<User[]>(PLACEHOLDER_USERS);
   const [activeUser, setActiveUserState] = useState<User | null>(PLACEHOLDER_USERS[0]);
   const [processedAlertIds, setProcessedAlertIds] = useState<Set<string>>(new Set());
-  const [isGeneratingAlerts, setIsGeneratingAlerts] = useState(false);
+  // Alerts are only generated once this profile's saved alerts + "already
+  // notified" ids have loaded. Generating before that treated every old alert as
+  // new and re-sent its notification on each app start / Expo reload.
+  const [alertsReadyFor, setAlertsReadyFor] = useState<string | null>(null);
+  // A ref, not state: two runs started in the same moment both saw the old
+  // `false` state and generated (and pushed) the same alerts twice.
+  const generatingRef = useRef(false);
+  // Ids already pushed as a notification this session — a last line of defence
+  // against sending the same alert twice.
+  const pushedIdsRef = useRef<Set<string>>(new Set());
   const [isSyncing, setIsSyncing] = useState(false);
+  const [notificationPrefs, setNotificationPrefs] = useState<NotificationPrefs>(DEFAULT_PREFS);
+  const [takenToday, setTakenToday] = useState<Record<string, string>>({});
+  const [takenDate, setTakenDate] = useState(localDateKey());
+
+  // ── Notification settings (Profile → Notifications), saved on this device ──
+  useEffect(() => {
+    loadPrefs().then(setNotificationPrefs);
+  }, []);
+
+  const updateNotificationPrefs = async (changes: Partial<NotificationPrefs>) => {
+    const next = { ...notificationPrefs, ...changes };
+    setNotificationPrefs(next);
+    await savePrefs(next);
+    // Turning a category on is a good moment to ask for permission.
+    if (Object.entries(changes).some(([k, v]) => v === true && k !== 'dndEnabled')) primeNotifications();
+  };
 
   // ── Active profile ID helper ──────────────────────────────────────────────
   const activeProfileId = activeUser?.id ?? 'auth';
@@ -163,8 +238,14 @@ export const MedicineProvider: React.FC<{
   // ── When activeUser changes, reload their medicines + alerts ──────────────
   useEffect(() => {
     if (!activeUser) return;
-    loadMedicinesForProfile(activeUser.id);
-    loadAlertsForProfile(activeUser.id);
+    const profileId = activeUser.id;
+    setAlertsReadyFor(null);
+    const today = localDateKey();
+    Promise.all([
+      loadMedicinesForProfile(profileId),
+      loadAlertsForProfile(profileId),
+      readTaken(profileId, today).then(map => { setTakenToday(map); setTakenDate(today); }),
+    ]).then(() => setAlertsReadyFor(profileId));
   }, [activeUser?.id]);
 
   // ── Load users list from storage ──────────────────────────────────────────
@@ -202,10 +283,49 @@ export const MedicineProvider: React.FC<{
     return () => unsubscribe();
   }, [firebaseUid]);
 
-  // ── Alert generation whenever medicines change ────────────────────────────
+  // ── Clock tick: re-check reminders every 30s so they fire on time ─────────
+  const [clockTick, setClockTick] = useState(0);
   useEffect(() => {
-    if (medicines.length > 0) generateAlerts();
-  }, [medicines]);
+    const id = setInterval(() => setClockTick(t => t + 1), 30_000);
+    return () => clearInterval(id);
+  }, []);
+
+  // ── Alert generation whenever medicines change, and as the clock moves ────
+  useEffect(() => {
+    const today = localDateKey();
+    if (today !== takenDate) {
+      setTakenDate(today);
+      readTaken(activeProfileId, today).then(setTakenToday);
+    }
+  }, [clockTick]);
+
+  useEffect(() => {
+    if (alertsReadyFor === activeProfileId && medicines.length > 0) generateAlerts();
+  }, [medicines, clockTick, notificationPrefs, alertsReadyFor, takenToday]);
+
+  // ── Keep the OS notification schedule in line with this profile's medicines
+  // (handles add/edit/delete, stock running out, expiry, and fresh installs).
+  useEffect(() => {
+    syncMedicineReminders(activeProfileId, medicines, notificationPrefs, takenToday);
+  }, [medicines, activeProfileId, notificationPrefs, takenToday]);
+
+  // Other family profiles keep their reminders too. They used to be scheduled
+  // only while that profile was active, so a settings change (or the one-time
+  // reset) never reached them.
+  useEffect(() => {
+    if (alertsReadyFor !== activeProfileId) return;
+    users
+      .filter(u => u.id !== activeProfileId)
+      .forEach(async u => {
+        try {
+          const stored = await AsyncStorage.getItem(medicinesKey(u.id));
+          const meds: Medicine[] = stored ? JSON.parse(stored) : [];
+          syncMedicineReminders(u.id, meds, notificationPrefs, await readTaken(u.id, localDateKey()));
+        } catch (e) {
+          console.warn('Reminder sync for profile failed:', u.id, e);
+        }
+      });
+  }, [alertsReadyFor, users.length, notificationPrefs]);
 
   // ── Storage helpers ───────────────────────────────────────────────────────
   const saveMedicines = async (updated: Medicine[]) => {
@@ -262,20 +382,11 @@ export const MedicineProvider: React.FC<{
       saveMedicineToCloud(firebaseUid, med);
     }
 
-    if (medicine.timeToTake?.length) {
-      scheduleMedicineReminders({
-        medicineId: medicine.id,
-        medicineName: medicine.name,
-        dosage: medicine.dosage,
-        times: medicine.timeToTake,
-      });
-    }
+    // Ask for notification permission now, while the user is interacting.
+    if (medicine.timeToTake?.length) primeNotifications();
   };
 
   const updateMedicine = async (updatedMedicine: Medicine) => {
-    const old = medicines.find(m => m.id === updatedMedicine.id);
-    if (old?.timeToTake?.length) cancelMedicineReminders(old.id, old.timeToTake);
-
     const updated = medicines.map(m => m.id === updatedMedicine.id ? updatedMedicine : m);
     setMedicines(updated);
     await saveMedicines(updated);
@@ -283,21 +394,9 @@ export const MedicineProvider: React.FC<{
     if (firebaseUid && activeUser?.id === 'auth') {
       saveMedicineToCloud(firebaseUid, updatedMedicine);
     }
-
-    if (updatedMedicine.timeToTake?.length) {
-      scheduleMedicineReminders({
-        medicineId: updatedMedicine.id,
-        medicineName: updatedMedicine.name,
-        dosage: updatedMedicine.dosage,
-        times: updatedMedicine.timeToTake,
-      });
-    }
   };
 
   const deleteMedicine = async (id: string) => {
-    const med = medicines.find(m => m.id === id);
-    if (med?.timeToTake?.length) cancelMedicineReminders(id, med.timeToTake);
-
     const updated = medicines.filter(m => m.id !== id);
     setMedicines(updated);
     await saveMedicines(updated);
@@ -320,6 +419,85 @@ export const MedicineProvider: React.FC<{
     const updated = alerts.map(a => a.id === id ? { ...a, read: true } : a);
     setAlerts(updated);
     await saveAlerts(updated);
+  };
+
+  // One update for all alerts. (Calling markAlertAsRead in a loop only kept the
+  // last change, because every call started from the same old list.)
+  const markAllAlertsAsRead = async () => {
+    const updated = alerts.map(a => (a.read ? a : { ...a, read: true }));
+    setAlerts(updated);
+    await saveAlerts(updated);
+  };
+
+  // Remove an alert from the list. Its id stays in processedAlertIds, so the
+  // same alert isn't generated again.
+  const dismissAlert = async (id: string) => {
+    const updated = alerts.filter(a => a.id !== id);
+    setAlerts(updated);
+    await saveAlerts(updated);
+  };
+
+  // ── Taken doses (Schedule → Take) ─────────────────────────────────────────
+  const loadTakenForDate = (date: Date) => readTaken(activeProfileId, localDateKey(date));
+
+  /**
+   * Mark a dose taken / not taken. Taking uses one unit of stock, un-marking
+   * gives it back. For today's doses it also cancels the "did you take it?"
+   * follow-ups (via the reminder sync), clears that dose's reminders from the
+   * bell, and sends a confirmation notification.
+   */
+  const setDoseTaken = async (medicine: Medicine, time: string, date: Date, taken: boolean) => {
+    const dk = localDateKey(date);
+    const isToday = dk === localDateKey();
+    const map = await readTaken(activeProfileId, dk);
+    const key = doseKey(medicine.id, time);
+    if (!!map[key] === taken) return map;
+
+    map[key] = taken ? new Date().toISOString() : '';
+    await AsyncStorage.setItem(takenKey(activeProfileId, dk), JSON.stringify(map));
+    if (isToday) setTakenToday({ ...map });
+
+    const current = medicines.find(m => m.id === medicine.id) ?? medicine;
+    const qty = taken
+      ? Math.max(0, current.currentQuantity - 1)
+      : Math.min(current.totalQuantity, current.currentQuantity + 1);
+
+    // Taking this dose leaves the stock at or below 20% → send a refill reminder.
+    const pctLeft = current.totalQuantity > 0 ? (qty / current.totalQuantity) * 100 : 0;
+    const sendRefill = taken && pctLeft <= LOW_STOCK_PERCENT && notificationPrefs.lowStockAlerts;
+    if (sendRefill) {
+      // The low-stock alert the stock change is about to create still goes in the
+      // bell, but its push is covered by the refill reminder below — no duplicate.
+      pushedIdsRef.current.add(`stock-${medicine.id}-${Math.round(pctLeft)}`);
+      if (qty === 0) pushedIdsRef.current.add(`empty-${medicine.id}`);
+    }
+
+    if (qty !== current.currentQuantity) await updateMedicine({ ...current, currentQuantity: qty });
+
+    if (taken) {
+      const doseId = `${medicine.id}-${time}-${dk}`;
+      const now = new Date();
+      const takenAt = formatTime12(`${now.getHours()}:${String(now.getMinutes()).padStart(2, '0')}`);
+      if (isToday) {
+        setAlerts(prev => {
+          const next = prev.filter(a => a.id !== `reminder-${doseId}` && !a.id.startsWith(`followup-${doseId}-`));
+          saveAlerts(next);
+          return next;
+        });
+      }
+      // ≤ 20% left → one notification that confirms the dose AND says to refill
+      // (tap opens Pharmacy; same id per medicine so the tray shows only the
+      // latest). Otherwise the usual "Dose taken ✓" for today's doses.
+      const n = notificationForTake({
+        med: medicine, left: qty, total: current.totalQuantity, takenAt, isToday, prefs: notificationPrefs,
+      });
+      if (n) {
+        sendInstantNotification(n.title, n.body, n.kind === 'refill' ? n.tag : `taken-${doseId}`, notificationPrefs, {
+          kind: n.kind, medicineId: medicine.id, screen: n.screen,
+        });
+      }
+    }
+    return map;
   };
 
   // ── User management ───────────────────────────────────────────────────────
@@ -364,8 +542,12 @@ export const MedicineProvider: React.FC<{
     await AsyncStorage.setItem('activeUserId', userId);
 
     // Load medicines + alerts for the new profile
+    setAlertsReadyFor(null);
     await loadMedicinesForProfile(userId);
     await loadAlertsForProfile(userId);
+    setTakenToday(await readTaken(userId, localDateKey()));
+    setTakenDate(localDateKey());
+    setAlertsReadyFor(userId);
   };
 
   const setActiveUser = async (userId: string) => switchActiveUser(userId);
@@ -375,8 +557,8 @@ export const MedicineProvider: React.FC<{
     findInteractionsForMedicine(name, medicines.map(m => m.name));
 
   const generateAlerts = async () => {
-    if (isGeneratingAlerts) return;
-    setIsGeneratingAlerts(true);
+    if (generatingRef.current) return;
+    generatingRef.current = true;
 
     try {
       const newAlerts: Alert[] = [];
@@ -388,7 +570,7 @@ export const MedicineProvider: React.FC<{
       medicines.forEach(medicine => {
         const expiryDate = new Date(medicine.expiryDate);
         expiryDate.setHours(0, 0, 0, 0);
-        const diffDays = Math.ceil((expiryDate.getTime() - today.getTime()) / 86400000);
+        const diffDays = Math.round((expiryDate.getTime() - today.getTime()) / 86400000);
 
         // ── Already expired alert ──
         if (diffDays < 0) {
@@ -408,12 +590,13 @@ export const MedicineProvider: React.FC<{
 
         // ── Expiring soon alert (1–30 days) ──
         const expiryAlertId = `expiry-${medicine.id}-${diffDays}`;
-        if (!currentProcessedIds.has(expiryAlertId) && diffDays > 0 && diffDays <= 30) {
+        if (!currentProcessedIds.has(expiryAlertId) && diffDays >= 0 && diffDays <= 30) {
           const dailyUsage = calculateDailyUsage(medicine.frequency);
           const daysOfSupply = medicine.currentQuantity / dailyUsage;
+          const when = diffDays === 0 ? 'today' : `in ${diffDays} day${diffDays === 1 ? '' : 's'}`;
           const desc = diffDays < daysOfSupply
-            ? `${medicine.name} will expire in ${diffDays} days. ~${Math.round(medicine.currentQuantity - dailyUsage * diffDays)} units will be wasted.`
-            : `${medicine.name} will expire in ${diffDays} days.`;
+            ? `${medicine.name} will expire ${when}. ~${Math.round(medicine.currentQuantity - dailyUsage * diffDays)} units will be wasted.`
+            : `${medicine.name} will expire ${when}.`;
           const title = diffDays < daysOfSupply ? 'Medicine Will Expire Before Use' : 'Medicine Expiring Soon';
 
           newAlerts.push({ id: expiryAlertId, type: 'expiry', title, description: desc, medicineIds: [medicine.id], createdAt: new Date().toISOString(), read: false });
@@ -423,7 +606,7 @@ export const MedicineProvider: React.FC<{
         // ── Low stock alert (skip if already zero) ──
         const pct = (medicine.currentQuantity / medicine.totalQuantity) * 100;
         const stockAlertId = `stock-${medicine.id}-${Math.round(pct)}`;
-        if (!currentProcessedIds.has(stockAlertId) && pct <= 20 && medicine.currentQuantity > 0) {
+        if (!currentProcessedIds.has(stockAlertId) && pct <= LOW_STOCK_PERCENT && medicine.currentQuantity > 0) {
           newAlerts.push({ id: stockAlertId, type: 'stock', title: 'Medicine Running Low', description: `${medicine.name} is running low (${Math.round(pct)}% remaining).`, medicineIds: [medicine.id], createdAt: new Date().toISOString(), read: false });
           currentProcessedIds.add(stockAlertId);
         }
@@ -457,17 +640,45 @@ export const MedicineProvider: React.FC<{
 
       // ── Reminder alerts — only for active (non-expired, in-stock) medicines ──
       const now = new Date();
+      const superseded = new Set<string>(); // doses whose older reminder alerts are replaced
       medicines.forEach(medicine => {
         // Skip expired or empty medicines
         const expiry = new Date(medicine.expiryDate);
         expiry.setHours(0, 0, 0, 0);
         if (expiry < today || medicine.currentQuantity <= 0) return;
 
+        if (!isDoseDay(medicine, now)) return;
+
         medicine.timeToTake?.forEach(time => {
           const [hours, minutes] = time.split(':').map(Number);
+          if (isNaN(hours) || isNaN(minutes)) return;
           const reminderTime = new Date();
           reminderTime.setHours(hours, minutes, 0, 0);
-          const rid = `reminder-${medicine.id}-${time}-${now.toISOString().split('T')[0]}`;
+          // Already marked taken in Schedule → no reminder, no follow-ups.
+          if (takenToday[doseKey(medicine.id, time)]) return;
+          // Local date — toISOString() is UTC and would roll over at 5:30 AM in IST
+          const dk = localDateKey(now);
+          const rid = `reminder-${medicine.id}-${time}-${dk}`;
+
+          // "Did you take it?" — every 5 min after the dose time, up to 1 hour.
+          // Only the current one (not a backlog when the app was closed); it
+          // replaces the earlier reminder/follow-ups for this dose in the bell.
+          const passed = followUpTimesFor(now, time, medicine.timeToTake ?? [])
+            .filter(d => d.getTime() <= now.getTime());
+          if (passed.length > 0) {
+            const k = passed.length;
+            const fid = `followup-${medicine.id}-${time}-${dk}-${k}`;
+            const fresh = now.getTime() - passed[k - 1].getTime() < FOLLOW_UP_INTERVAL_MIN * 60000;
+            if (fresh && !currentProcessedIds.has(fid)) {
+              const { title, body } = followUpMessage(medicine, time);
+              newAlerts.push({ id: fid, type: 'reminder', title, description: body, medicineIds: [medicine.id], createdAt: new Date().toISOString(), read: false });
+              currentProcessedIds.add(fid);
+              currentProcessedIds.add(rid); // the first reminder is covered by this one
+              superseded.add(`${medicine.id}-${time}-${dk}`);
+              return;
+            }
+          }
+
           if (!currentProcessedIds.has(rid)) {
             const diff = Math.floor(Math.abs(now.getTime() - reminderTime.getTime()) / 60000);
             if (diff <= 60 && now.getTime() >= reminderTime.getTime()) {
@@ -478,8 +689,37 @@ export const MedicineProvider: React.FC<{
         });
       });
 
+      // Drop categories the user turned off. Their ids are un-marked as processed,
+      // so switching the setting back on brings them back.
+      for (let i = newAlerts.length - 1; i >= 0; i--) {
+        if (!alertTypeEnabled(newAlerts[i].type, notificationPrefs)) {
+          currentProcessedIds.delete(newAlerts[i].id);
+          newAlerts.splice(i, 1);
+        }
+      }
+
+      // Push notifications for new alerts:
+      //  - phone: low stock & interactions (dose + expiry are pre-scheduled by
+      //    syncMedicineReminders so they arrive even when the app is closed)
+      //  - web: everything (browsers have no scheduler)
+      newAlerts
+        .filter(a => Platform.OS === 'web' || a.type === 'stock' || a.type === 'interaction')
+        .filter(a => !pushedIdsRef.current.has(a.id))
+        .forEach(a => {
+          pushedIdsRef.current.add(a.id);
+          const screen = a.type === 'stock' ? '/pharmacy' : a.type === 'reminder' ? '/schedule' : '/';
+          sendInstantNotification(a.title, a.description, a.id, notificationPrefs, { screen });
+        });
+
       if (newAlerts.length > 0) {
-        const all = [...alerts, ...newAlerts];
+        const newIds = new Set(newAlerts.map(a => a.id));
+        const all = [...alerts, ...newAlerts].filter(a => {
+          for (const dose of superseded) {
+            if (a.id === `reminder-${dose}`) return false;
+            if (a.id.startsWith(`followup-${dose}-`) && !newIds.has(a.id)) return false;
+          }
+          return true;
+        });
         const unique = Array.from(new Map(all.map(a => [a.id, a])).values());
         setAlerts(unique);
         await saveAlerts(unique);
@@ -489,7 +729,7 @@ export const MedicineProvider: React.FC<{
     } catch (e) {
       console.error('Error generating alerts:', e);
     } finally {
-      setIsGeneratingAlerts(false);
+      generatingRef.current = false;
     }
   };
 
@@ -511,7 +751,14 @@ export const MedicineProvider: React.FC<{
     <MedicineContext.Provider
       value={{
         medicines,
-        alerts,
+        alerts: alerts.filter(a => alertTypeEnabled(a.type, notificationPrefs)),
+        markAllAlertsAsRead,
+        dismissAlert,
+        notificationPrefs,
+        updateNotificationPrefs,
+        takenToday,
+        loadTakenForDate,
+        setDoseTaken,
         users,
         activeUser,
         isSyncing,

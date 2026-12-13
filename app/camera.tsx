@@ -12,7 +12,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as ImagePicker from 'expo-image-picker';
-import { X, Zap, ImageIcon, RotateCcw } from 'lucide-react-native';
+import { X, Zap, ImageIcon, RotateCcw, Camera as CameraIcon } from 'lucide-react-native';
 import { router } from 'expo-router';
 import { Colors, Spacing, FontSize, BorderRadius, Shadow } from '../constants/theme';
 import { recognizeText } from '../services/ocrService';
@@ -120,7 +120,174 @@ function parseOCRText(text: string): OCRResult {
   return result;
 }
 
+/**
+ * A live in-page camera on web needs getUserMedia, which browsers only expose
+ * on secure origins (https:// or localhost). When the app is opened over a LAN
+ * IP (http://192.168.x.x:8081) or in an in-app browser, it's missing — in that
+ * case we fall back to the phone's native camera via a file input.
+ */
+const webLiveCameraSupported =
+  Platform.OS === 'web' &&
+  typeof window !== 'undefined' &&
+  window.isSecureContext === true &&
+  typeof navigator !== 'undefined' &&
+  !!navigator.mediaDevices?.getUserMedia;
+
 export default function CameraScreen() {
+  const [useFallback, setUseFallback] = useState(false);
+  if (Platform.OS === 'web' && (!webLiveCameraSupported || useFallback)) {
+    return <WebCaptureFallback />;
+  }
+  return <LiveCameraScreen onUseFallback={() => setUseFallback(true)} />;
+}
+
+function WebCaptureFallback() {
+  const [capturedImage, setCapturedImage] = useState<string | null>(null);
+  const [isProcessing, setIsProcessing] = useState(false);
+
+  const run = async (pick: () => Promise<ImagePicker.ImagePickerResult>) => {
+    try {
+      const result = await pick();
+      if (!result.canceled && result.assets[0]) {
+        setIsProcessing(true);
+        setCapturedImage(result.assets[0].uri);
+        await processImage(result.assets[0].uri, () => setCapturedImage(null));
+      }
+    } catch (error) {
+      console.error('Error capturing image:', error);
+      showAlert('Error', 'Could not open the camera. Try uploading a photo instead.', [{ text: 'OK' }]);
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  // On phones, launchCameraAsync renders <input capture="environment">, which
+  // opens the native camera app directly — works even on plain http.
+  const takePhoto = () =>
+    run(() => ImagePicker.launchCameraAsync({ mediaTypes: ['images'], quality: 0.8 }));
+  const uploadPhoto = () =>
+    run(() => ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], quality: 0.8 }));
+
+  if (capturedImage) {
+    return (
+      <SafeAreaView style={styles.container}>
+        <View style={styles.previewContainer}>
+          <Image source={{ uri: capturedImage }} style={styles.previewImage} />
+          {isProcessing && (
+            <View style={styles.processingOverlay}>
+              <ActivityIndicator size="large" color={Colors.white} />
+              <Text style={styles.processingText}>Scanning medicine label...</Text>
+            </View>
+          )}
+        </View>
+      </SafeAreaView>
+    );
+  }
+
+  return (
+    <SafeAreaView style={[styles.container, { backgroundColor: Colors.background }]}>
+      <View style={styles.header}>
+        <TouchableOpacity onPress={() => router.back()} style={styles.closeButton}>
+          <X size={24} color={Colors.textPrimary} />
+        </TouchableOpacity>
+        <Text style={styles.headerTitle}>Scan Medicine</Text>
+        <View style={{ width: 40 }} />
+      </View>
+      <View style={styles.centered}>
+        <Text style={styles.permissionTitle}>Scan Medicine Label</Text>
+        <Text style={styles.permissionText}>
+          Take a clear photo of the label. We'll read the name, dosage and expiry for you.
+        </Text>
+        <TouchableOpacity style={styles.permissionButton} onPress={takePhoto}>
+          <CameraIcon size={20} color={Colors.white} />
+          <Text style={[styles.permissionButtonText, { marginLeft: 8 }]}>Take Photo</Text>
+        </TouchableOpacity>
+        <TouchableOpacity style={styles.outlineButton} onPress={uploadPhoto}>
+          <ImageIcon size={20} color={Colors.primary} />
+          <Text style={[styles.secondaryButtonText, { marginLeft: 8 }]}>Upload from Gallery</Text>
+        </TouchableOpacity>
+        <TouchableOpacity style={styles.secondaryButton} onPress={() => router.back()}>
+          <Text style={styles.secondaryButtonText}>Enter Manually</Text>
+        </TouchableOpacity>
+      </View>
+    </SafeAreaView>
+  );
+}
+
+type Btn = { text: string; onPress?: () => void };
+/** Alert.alert is a no-op on react-native-web — use browser dialogs there. */
+function showAlert(title: string, message: string, buttons: Btn[]) {
+  if (Platform.OS !== 'web') {
+    Alert.alert(title, message, buttons);
+    return;
+  }
+  if (buttons.length >= 2) {
+    const ok = window.confirm(`${title}
+
+${message}
+
+OK = ${buttons[0].text}, Cancel = ${buttons[1].text}`);
+    (ok ? buttons[0] : buttons[1]).onPress?.();
+  } else {
+    window.alert(`${title}
+
+${message}`);
+    buttons[0]?.onPress?.();
+  }
+}
+
+async function processImage(uri: string, retry: () => void) {
+  try {
+    let recognizedText = '';
+
+    try {
+      // Use Google Cloud Vision API — works everywhere (Expo Go, web, native builds)
+      recognizedText = await recognizeText(uri);
+    } catch (ocrError: any) {
+      console.warn('Cloud Vision OCR failed:', ocrError.message || ocrError);
+      const msg = ocrError.message?.includes('not enabled')
+        ? ocrError.message
+        : 'OCR could not process this image. Make sure Cloud Vision API is enabled for your Firebase project.';
+      showAlert('OCR Unavailable', msg, [
+        { text: 'Try Again', onPress: retry },
+        { text: 'Enter Manually', onPress: () => router.back() },
+      ]);
+      return;
+    }
+
+    if (recognizedText) {
+      const parsed = parseOCRText(recognizedText);
+      router.navigate({
+        pathname: '/(tabs)/add',
+        params: {
+          ocrName: parsed.name || '',
+          ocrDosage: parsed.dosage || '',
+          ocrExpiry: parsed.expiryDate || '',
+          ocrQuantity: parsed.quantity || '',
+          ocrRawText: parsed.rawText,
+        },
+      });
+    } else {
+      showAlert(
+        'No Text Found',
+        'Could not recognize text in the image. Try taking a clearer photo with good lighting.',
+        [
+          { text: 'Try Again', onPress: retry },
+          { text: 'Enter Manually', onPress: () => router.back() },
+        ]
+      );
+    }
+  } catch (error) {
+    console.error('OCR processing error:', error);
+    showAlert(
+      'Processing Error',
+      'Failed to process the image. You can enter medicine details manually.',
+      [{ text: 'OK', onPress: () => router.back() }]
+    );
+  }
+}
+
+function LiveCameraScreen({ onUseFallback }: { onUseFallback: () => void }) {
   const [permission, requestPermission] = useCameraPermissions();
   const [capturedImage, setCapturedImage] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -138,14 +305,14 @@ export default function CameraScreen() {
         base64: false,
       });
       if (!photo) {
-        Alert.alert('Error', 'Failed to capture image. Please try again.');
+        showAlert('Error', 'Failed to capture image. Please try again.', [{ text: 'OK' }]);
         return;
       }
       setCapturedImage(photo.uri);
-      await processImage(photo.uri);
+      await processImage(photo.uri, () => setCapturedImage(null));
     } catch (error) {
       console.error('Error capturing image:', error);
-      Alert.alert('Error', 'Failed to capture image. Please try again.');
+      showAlert('Error', 'Failed to capture image. Please try again.', [{ text: 'OK' }]);
     } finally {
       setIsProcessing(false);
     }
@@ -154,74 +321,20 @@ export default function CameraScreen() {
   const handlePickImage = async () => {
     try {
       const result = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ImagePicker.MediaTypeOptions.Images,
+        mediaTypes: ['images'],
         quality: 0.8,
       });
 
       if (!result.canceled && result.assets[0]) {
         setIsProcessing(true);
         setCapturedImage(result.assets[0].uri);
-        await processImage(result.assets[0].uri);
+        await processImage(result.assets[0].uri, () => setCapturedImage(null));
       }
     } catch (error) {
       console.error('Error picking image:', error);
-      Alert.alert('Error', 'Failed to pick image.');
+      showAlert('Error', 'Failed to pick image.', [{ text: 'OK' }]);
     } finally {
       setIsProcessing(false);
-    }
-  };
-
-  const processImage = async (uri: string) => {
-    try {
-      let recognizedText = '';
-
-      try {
-        // Use Google Cloud Vision API — works everywhere (Expo Go, web, native builds)
-        recognizedText = await recognizeText(uri);
-      } catch (ocrError: any) {
-        console.warn('Cloud Vision OCR failed:', ocrError.message || ocrError);
-        // Show the specific error so the user knows what to fix
-        const msg = ocrError.message?.includes('not enabled')
-          ? ocrError.message
-          : 'OCR could not process this image. Make sure Cloud Vision API is enabled for your Firebase project.';
-        Alert.alert('OCR Unavailable', msg, [
-          { text: 'Try Again', onPress: () => setCapturedImage(null) },
-          { text: 'Enter Manually', onPress: () => router.back() },
-        ]);
-        return;
-      }
-
-      if (recognizedText) {
-        const parsed = parseOCRText(recognizedText);
-        
-        // Navigate back to add screen with parsed data
-        router.navigate({
-          pathname: '/(tabs)/add',
-          params: {
-            ocrName: parsed.name || '',
-            ocrDosage: parsed.dosage || '',
-            ocrExpiry: parsed.expiryDate || '',
-            ocrQuantity: parsed.quantity || '',
-            ocrRawText: parsed.rawText,
-          },
-        });
-      } else {
-        Alert.alert(
-          'No Text Found',
-          'Could not recognize text in the image. Try taking a clearer photo with good lighting.',
-          [
-            { text: 'Try Again', onPress: () => setCapturedImage(null) },
-            { text: 'Enter Manually', onPress: () => router.back() },
-          ]
-        );
-      }
-    } catch (error) {
-      console.error('OCR processing error:', error);
-      Alert.alert(
-        'Processing Error',
-        'Failed to process the image. You can enter medicine details manually.',
-        [{ text: 'OK', onPress: () => router.back() }]
-      );
     }
   };
 
@@ -249,6 +362,14 @@ export default function CameraScreen() {
           >
             <Text style={styles.permissionButtonText}>Grant Permission</Text>
           </TouchableOpacity>
+          {Platform.OS === 'web' && (
+            // If the browser has blocked the camera for this site, the prompt
+            // won't reappear — let the user use the phone's camera app instead.
+            <TouchableOpacity style={styles.outlineButton} onPress={onUseFallback}>
+              <CameraIcon size={20} color={Colors.primary} />
+              <Text style={[styles.secondaryButtonText, { marginLeft: 8 }]}>Use Phone Camera App</Text>
+            </TouchableOpacity>
+          )}
           <TouchableOpacity
             style={styles.secondaryButton}
             onPress={() => router.back()}
@@ -283,34 +404,6 @@ export default function CameraScreen() {
               </TouchableOpacity>
             </View>
           )}
-        </View>
-      </SafeAreaView>
-    );
-  }
-
-  // Web fallback — no camera available
-  if (Platform.OS === 'web') {
-    return (
-      <SafeAreaView style={styles.container}>
-        <View style={styles.header}>
-          <TouchableOpacity onPress={() => router.back()} style={styles.closeButton}>
-            <X size={24} color={Colors.textPrimary} />
-          </TouchableOpacity>
-          <Text style={styles.headerTitle}>Scan Medicine</Text>
-          <View style={{ width: 40 }} />
-        </View>
-        <View style={styles.centered}>
-          <Text style={styles.permissionTitle}>Camera Not Available</Text>
-          <Text style={styles.permissionText}>
-            Camera scanning is only available on mobile devices. You can upload a photo instead.
-          </Text>
-          <TouchableOpacity style={styles.permissionButton} onPress={handlePickImage}>
-            <ImageIcon size={20} color={Colors.white} />
-            <Text style={[styles.permissionButtonText, { marginLeft: 8 }]}>Upload Photo</Text>
-          </TouchableOpacity>
-          <TouchableOpacity style={styles.secondaryButton} onPress={() => router.back()}>
-            <Text style={styles.secondaryButtonText}>Enter Manually</Text>
-          </TouchableOpacity>
         </View>
       </SafeAreaView>
     );
@@ -426,6 +519,16 @@ const styles = StyleSheet.create({
     color: Colors.white,
     fontSize: FontSize.md,
     fontWeight: '600',
+  },
+  outlineButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderWidth: 1.5,
+    borderColor: Colors.primary,
+    paddingHorizontal: Spacing.xxl,
+    paddingVertical: Spacing.lg,
+    borderRadius: BorderRadius.lg,
+    marginBottom: Spacing.sm,
   },
   secondaryButton: {
     paddingHorizontal: Spacing.xxl,

@@ -2,10 +2,11 @@ import { supabase } from '../config/supabase';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
+// Minimal shape the sync needs. (It used to have `[key: string]: unknown`, which
+// TypeScript won't match against the app's `Medicine` interface.)
 interface MedicineRecord {
   id: string;
   createdAt?: string;
-  [key: string]: unknown;
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────

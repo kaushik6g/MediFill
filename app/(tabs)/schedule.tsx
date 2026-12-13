@@ -16,18 +16,17 @@ import {
   CalendarDays,
 } from 'lucide-react-native';
 import Animated, { FadeInDown, FadeInRight, Layout } from 'react-native-reanimated';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useMedicineContext } from '../../context/MedicineContext';
+import { doseKey, isDoseDay, localDateKey } from '../../services/notificationService';
+import { daysUntilExpiry } from '../../utils/medicineValidation';
+import MonthCalendar from '../../components/MonthCalendar';
 import { Colors, Spacing, FontSize, BorderRadius, Shadow } from '../../constants/theme';
 
 interface ScheduleItem {
   id: string;
   time: string;
-  medicines: { id: string; name: string; dosage: string; taken: boolean }[];
+  medicines: { id: string; name: string; dosage: string; taken: boolean; expired: boolean }[];
 }
-
-const getTakenStorageKey = (date: Date) =>
-  `schedule_taken_${date.toISOString().split('T')[0]}`;
 
 const DAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const MONTH_LABELS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
@@ -43,60 +42,58 @@ function buildWeekDays(anchor: Date): Date[] {
   return days;
 }
 
+// Local calendar dates (toISOString() is UTC, which put doses taken before
+// 5:30 AM in India on the previous day).
 function isSameDay(a: Date, b: Date) {
-  return a.toISOString().split('T')[0] === b.toISOString().split('T')[0];
+  return localDateKey(a) === localDateKey(b);
 }
 
 export default function ScheduleScreen() {
-  const { medicines, updateMedicine, activeUser } = useMedicineContext();
+  const { medicines, activeUser, takenToday, loadTakenForDate, setDoseTaken } = useMedicineContext();
   const [selectedDate, setSelectedDate] = useState(new Date());
   const [weekAnchor, setWeekAnchor] = useState(new Date());
   const [schedule, setSchedule] = useState<ScheduleItem[]>([]);
-  const [takenMap, setTakenMap] = useState<Record<string, boolean>>({});
+  const [takenMap, setTakenMap] = useState<Record<string, string>>({});
+  const [showCalendar, setShowCalendar] = useState(false);
 
-  const dateStr = selectedDate.toISOString().split('T')[0];
+  const dateStr = localDateKey(selectedDate);
   const today = new Date();
   const weekDays = buildWeekDays(weekAnchor);
 
   // ── Taken status ──────────────────────────────────────────────────────────
+  // Taken doses live in MedicineContext so reminders can see them (marking a
+  // dose taken stops its "did you take it?" follow-ups).
   const loadTakenStatus = useCallback(async () => {
-    try {
-      const stored = await AsyncStorage.getItem(getTakenStorageKey(selectedDate));
-      setTakenMap(stored ? JSON.parse(stored) : {});
-    } catch (_) { setTakenMap({}); }
-  }, [dateStr]);
-
-  const saveTakenStatus = async (map: Record<string, boolean>) => {
-    try {
-      await AsyncStorage.setItem(getTakenStorageKey(selectedDate), JSON.stringify(map));
-    } catch (_) {}
-  };
+    setTakenMap(await loadTakenForDate(selectedDate));
+  }, [dateStr, activeUser?.id]);
 
   useEffect(() => { loadTakenStatus(); }, [loadTakenStatus]);
+  // Today's record can change elsewhere (new day, profile switch).
+  useEffect(() => {
+    if (dateStr === localDateKey()) setTakenMap(takenToday);
+  }, [takenToday]);
 
   // ── Build schedule ────────────────────────────────────────────────────────
   useEffect(() => {
     if (!medicines.length) { setSchedule([]); return; }
 
-    // Only include medicines that are NOT expired and have stock remaining
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const activeMeds = medicines.filter(med => {
-      const expiry = new Date(med.expiryDate);
-      expiry.setHours(0, 0, 0, 0);
-      return expiry >= today && med.currentQuantity > 0;
-    });
+    // Medicines with stock. Expiry is judged against the day being viewed (it
+    // used to be today's date for every day): doses on or before the expiry
+    // date are normal; after it they're shown crossed out as "Expired".
+    const activeMeds = medicines.filter(med => med.currentQuantity > 0);
 
     if (!activeMeds.length) { setSchedule([]); return; }
 
     const timeMap = new Map<string, ScheduleItem>();
     activeMeds.forEach(med => {
+      // "Every other day" / "Once a week" medicines only on their dose days
+      if (!isDoseDay(med, selectedDate)) return;
       med.timeToTake?.forEach(time => {
         if (!timeMap.has(time)) timeMap.set(time, { id: `time-${time}`, time, medicines: [] });
-        const takenKey = `${med.id}-${time}-${dateStr}`;
         timeMap.get(time)!.medicines.push({
           id: med.id, name: med.name, dosage: med.dosage,
-          taken: takenMap[takenKey] || false,
+          taken: !!takenMap[doseKey(med.id, time)],
+          expired: daysUntilExpiry(med.expiryDate, selectedDate) < 0,
         });
       });
     });
@@ -109,17 +106,19 @@ export default function ScheduleScreen() {
   }, [medicines, takenMap, dateStr]);
 
   // ── Toggle taken ──────────────────────────────────────────────────────────
+  const isFutureDay = dateStr > localDateKey();
+
   const toggleMedicineTaken = async (medicineId: string, time: string) => {
-    const key = `${medicineId}-${time}-${dateStr}`;
-    const newMap = { ...takenMap, [key]: !takenMap[key] };
-    setTakenMap(newMap);
-    await saveTakenStatus(newMap);
-    if (!takenMap[key]) {
-      const med = medicines.find(m => m.id === medicineId);
-      if (med && med.currentQuantity > 0) {
-        await updateMedicine({ ...med, currentQuantity: med.currentQuantity - 1 });
-      }
-    }
+    if (isFutureDay) return; // can't take tomorrow's dose today
+    const med = medicines.find(m => m.id === medicineId);
+    if (!med) return;
+    if (daysUntilExpiry(med.expiryDate, selectedDate) < 0) return; // expired — don't take
+    const taken = !!takenMap[doseKey(medicineId, time)];
+    // Optimistic update so the button responds instantly
+    setTakenMap(prev => ({ ...prev, [doseKey(medicineId, time)]: taken ? '' : new Date().toISOString() }));
+    // Taking uses one unit of stock; un-marking gives it back. Today's doses
+    // also send a confirmation and stop that dose's follow-up reminders.
+    setTakenMap(await setDoseTaken(med, time, selectedDate, !taken));
   };
 
   // ── Navigation ────────────────────────────────────────────────────────────
@@ -131,6 +130,21 @@ export default function ScheduleScreen() {
 
   const selectDay = (date: Date) => setSelectedDate(new Date(date));
 
+  // From the month calendar: select the day and move the week strip to it.
+  const jumpToDate = (date: Date) => {
+    setSelectedDate(new Date(date));
+    setWeekAnchor(new Date(date));
+  };
+
+  // Doses due on a date (expired medicines excluded) — used for the calendar dots.
+  const getDoseKeys = useCallback(
+    (date: Date) =>
+      medicines
+        .filter(m => m.currentQuantity > 0 && isDoseDay(m, date) && daysUntilExpiry(m.expiryDate, date) >= 0)
+        .flatMap(m => (m.timeToTake ?? []).map(t => doseKey(m.id, t))),
+    [medicines]
+  );
+
   const formatTime = (time: string) => {
     if (!time || !time.includes(':')) return '--:--';
     const [h, m] = time.split(':').map(Number);
@@ -139,8 +153,9 @@ export default function ScheduleScreen() {
   };
 
   // ── Stats ─────────────────────────────────────────────────────────────────
-  const totalDoses = schedule.reduce((a, s) => a + s.medicines.length, 0);
-  const takenDoses = schedule.reduce((a, s) => a + s.medicines.filter(m => m.taken).length, 0);
+  // Expired doses don't count towards adherence
+  const totalDoses = schedule.reduce((a, s) => a + s.medicines.filter(m => !m.expired).length, 0);
+  const takenDoses = schedule.reduce((a, s) => a + s.medicines.filter(m => m.taken && !m.expired).length, 0);
   const pct = totalDoses > 0 ? Math.round((takenDoses / totalDoses) * 100) : 0;
   const adherenceColor =
     pct === 100 ? Colors.success : pct >= 50 ? Colors.warning : Colors.danger;
@@ -158,12 +173,24 @@ export default function ScheduleScreen() {
             <Text style={styles.subtitle}>for {activeUser.name}</Text>
           )}
         </View>
-        {totalDoses > 0 && (
-          <View style={styles.pctBadge}>
-            <Text style={[styles.pctBadgeNum, { color: adherenceColor }]}>{pct}%</Text>
-            <Text style={styles.pctBadgeLabel}>done</Text>
-          </View>
-        )}
+        <View style={styles.headerRight}>
+          {totalDoses > 0 && (
+            <View style={styles.pctBadge}>
+              <Text style={[styles.pctBadgeNum, { color: adherenceColor }]}>{pct}%</Text>
+              <Text style={styles.pctBadgeLabel}>done</Text>
+            </View>
+          )}
+          <TouchableOpacity
+            style={styles.calendarBtn}
+            onPress={() => setShowCalendar(true)}
+            accessibilityLabel="Open calendar"
+          >
+            <CalendarDays size={20} color={Colors.primary} />
+            <Text style={styles.calendarBtnText}>
+              {MONTH_LABELS[selectedDate.getMonth()]} {selectedDate.getDate()}
+            </Text>
+          </TouchableOpacity>
+        </View>
       </Animated.View>
 
       {/* ── 7-day strip ── */}
@@ -256,23 +283,36 @@ export default function ScheduleScreen() {
                   <Animated.View
                     key={`${med.id}-${item.time}`}
                     layout={Layout.springify()}
-                    style={[styles.medCard, med.taken && styles.medCardTaken]}
+                    style={[styles.medCard, med.taken && styles.medCardTaken, med.expired && styles.medCardExpired]}
                   >
-                    <View style={[styles.medIcon, med.taken && styles.medIconTaken]}>
-                      <Pill size={18} color={med.taken ? Colors.success : Colors.primary} />
+                    <View style={[styles.medIcon, med.taken && styles.medIconTaken, med.expired && styles.medIconExpired]}>
+                      <Pill size={18} color={med.expired ? Colors.danger : med.taken ? Colors.success : Colors.primary} />
                     </View>
                     <View style={styles.medInfo}>
-                      <Text style={[styles.medName, med.taken && styles.medNameTaken]} numberOfLines={1}>
+                      <Text
+                        style={[styles.medName, med.taken && styles.medNameTaken, med.expired && styles.medNameExpired]}
+                        numberOfLines={1}
+                      >
                         {med.name}
                       </Text>
-                      <Text style={styles.medDosage}>{med.dosage}</Text>
+                      <Text style={[styles.medDosage, med.expired && styles.medDosageExpired]}>
+                        {med.expired ? `${med.dosage} · expired — don't take` : med.dosage}
+                      </Text>
                     </View>
+                    {med.expired ? (
+                      <View style={styles.expiredPill}>
+                        <Text style={styles.expiredPillText}>Expired</Text>
+                      </View>
+                    ) : (
                     <TouchableOpacity
-                      style={[styles.takeBtn, med.taken && styles.takeBtnDone]}
+                      style={[styles.takeBtn, med.taken && styles.takeBtnDone, isFutureDay && styles.takeBtnUpcoming]}
                       onPress={() => toggleMedicineTaken(med.id, item.time)}
                       activeOpacity={0.75}
+                      disabled={isFutureDay}
                     >
-                      {med.taken ? (
+                      {isFutureDay ? (
+                        <Text style={[styles.takeBtnText, { color: Colors.textMuted }]}>Upcoming</Text>
+                      ) : med.taken ? (
                         <>
                           <Check size={14} color={Colors.white} />
                           <Text style={styles.takeBtnText}>Taken</Text>
@@ -281,6 +321,7 @@ export default function ScheduleScreen() {
                         <Text style={[styles.takeBtnText, { color: Colors.primary }]}>Take</Text>
                       )}
                     </TouchableOpacity>
+                    )}
                   </Animated.View>
                 ))}
               </View>
@@ -289,11 +330,21 @@ export default function ScheduleScreen() {
         )}
         <View style={{ height: 100 }} />
       </ScrollView>
+
+      <MonthCalendar
+        visible={showCalendar}
+        selectedDate={selectedDate}
+        onSelect={jumpToDate}
+        onClose={() => setShowCalendar(false)}
+        getDoseKeys={getDoseKeys}
+        loadTakenForDate={loadTakenForDate}
+      />
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
+  takeBtnUpcoming: { backgroundColor: Colors.surfaceSecondary, borderColor: Colors.border },
   container: { flex: 1, backgroundColor: '#F0F7F6' },
 
   // Header
@@ -316,6 +367,13 @@ const styles = StyleSheet.create({
     ...Shadow.sm,
   },
   pctBadgeNum: { fontSize: FontSize.xl, fontWeight: '800' },
+  headerRight: { flexDirection: 'row', alignItems: 'center', gap: Spacing.sm },
+  calendarBtn: {
+    alignItems: 'center', justifyContent: 'center', gap: 2,
+    backgroundColor: Colors.white, borderRadius: 14,
+    paddingHorizontal: Spacing.md, paddingVertical: 6, ...Shadow.sm,
+  },
+  calendarBtnText: { fontSize: 10, fontWeight: '700', color: Colors.primary },
   pctBadgeLabel: { fontSize: FontSize.xs, color: Colors.textTertiary, fontWeight: '500' },
 
   // 7-day strip
@@ -331,18 +389,20 @@ const styles = StyleSheet.create({
     ...Shadow.sm,
   },
   weekArrow: {
-    width: 32, height: 32, borderRadius: 16,
+    width: 28, height: 28, borderRadius: 14,
     justifyContent: 'center', alignItems: 'center',
     backgroundColor: Colors.primaryLight,
   },
-  weekDays: { flex: 1, flexDirection: 'row', justifyContent: 'space-around' },
+  // Cells share the space evenly and may shrink, so 7 days + arrows fit on 320px phones
+  weekDays: { flex: 1, minWidth: 0, flexDirection: 'row', marginHorizontal: 2 },
   dayCell: {
+    flex: 1,
+    minWidth: 0,
     alignItems: 'center',
     paddingVertical: 6,
-    paddingHorizontal: 6,
+    marginHorizontal: 1,
     borderRadius: 12,
     gap: 3,
-    minWidth: 34,
   },
   dayCellActive: { backgroundColor: Colors.primary },
   dayLabel: { fontSize: 10, fontWeight: '600', color: Colors.textTertiary },
@@ -420,6 +480,15 @@ const styles = StyleSheet.create({
   medInfo: { flex: 1 },
   medName: { fontSize: FontSize.md, fontWeight: '700', color: Colors.textPrimary },
   medNameTaken: { textDecorationLine: 'line-through', color: Colors.textTertiary },
+  medCardExpired: { backgroundColor: Colors.dangerLight, borderColor: '#FECACA', opacity: 0.85 },
+  medIconExpired: { backgroundColor: '#FEE2E2' },
+  medNameExpired: { textDecorationLine: 'line-through', color: Colors.danger },
+  medDosageExpired: { color: Colors.danger },
+  expiredPill: {
+    paddingHorizontal: Spacing.md, paddingVertical: Spacing.sm,
+    borderRadius: BorderRadius.full, backgroundColor: '#FEE2E2',
+  },
+  expiredPillText: { fontSize: FontSize.xs, fontWeight: '700', color: Colors.danger },
   medDosage: { fontSize: FontSize.xs, color: Colors.textTertiary, marginTop: 2 },
   takeBtn: {
     flexDirection: 'row', alignItems: 'center', gap: 5,

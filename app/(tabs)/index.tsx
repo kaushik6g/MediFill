@@ -33,6 +33,7 @@ import {
 import { useMedicineContext } from '../../context/MedicineContext';
 import { useAuth } from '../../context/AuthContext';
 import MedicineCard from '../../components/MedicineCard';
+import { daysUntilExpiry } from '../../utils/medicineValidation';
 import { router } from 'expo-router';
 import {
   Colors,
@@ -61,8 +62,14 @@ function AlertDrawer({
   const slideAnim = useRef(new RNAnimated.Value(-500)).current;
   const bgAnim    = useRef(new RNAnimated.Value(0)).current;
 
+  // Stay mounted until the close animation has finished, then unmount.
+  // (Previously this read the private `slideAnim._value`, which isn't part of the
+  // Animated API and isn't updated in JS when useNativeDriver is on.)
+  const [mounted, setMounted] = useState(visible);
+
   useEffect(() => {
     if (visible) {
+      setMounted(true);
       RNAnimated.parallel([
         RNAnimated.spring(slideAnim, { toValue: 0, useNativeDriver: true, damping: 22, stiffness: 200 }),
         RNAnimated.timing(bgAnim, { toValue: 1, duration: 250, useNativeDriver: true }),
@@ -71,7 +78,9 @@ function AlertDrawer({
       RNAnimated.parallel([
         RNAnimated.timing(slideAnim, { toValue: -500, duration: 220, useNativeDriver: true }),
         RNAnimated.timing(bgAnim, { toValue: 0, duration: 200, useNativeDriver: true }),
-      ]).start();
+      ]).start(({ finished }) => {
+        if (finished) setMounted(false);
+      });
     }
   }, [visible]);
 
@@ -97,7 +106,7 @@ function AlertDrawer({
     return <AlertCircle size={18} color={color} />;
   };
 
-  if (!visible && slideAnim._value === -500) return null;
+  if (!visible && !mounted) return null;
 
   return (
     <Modal visible={visible} transparent animationType="none" onRequestClose={onClose}>
@@ -131,7 +140,7 @@ function AlertDrawer({
             )}
           </View>
           <View style={drawerStyles.headerRight}>
-            {alerts.length > 0 && (
+            {unreadCount > 0 && (
               <TouchableOpacity style={drawerStyles.clearBtn} onPress={onDismissAll}>
                 <Check size={13} color={Colors.primary} />
                 <Text style={drawerStyles.clearBtnText}>Mark all read</Text>
@@ -277,7 +286,7 @@ const drawerStyles = StyleSheet.create({
 
 // ── Main Screen ───────────────────────────────────────────────────────────────
 export default function HomeScreen() {
-  const { medicines, alerts, loadMedicines, markAlertAsRead, activeUser } =
+  const { medicines, alerts, loadMedicines, dismissAlert, markAllAlertsAsRead, activeUser } =
     useMedicineContext();
   const { profile } = useAuth();
   const [refreshing, setRefreshing]       = useState(false);
@@ -313,14 +322,15 @@ export default function HomeScreen() {
 
   const unreadAlerts = alerts.filter((a) => !a.read);
 
-  const handleDismiss = (alertId: string) => markAlertAsRead(alertId);
-  const handleDismissAll = () => alerts.forEach((a) => markAlertAsRead(a.id));
+  // X removes the alert; "Mark all read" clears the unread badge in one update.
+  const handleDismiss = (alertId: string) => dismissAlert(alertId);
+  const handleDismissAll = () => markAllAlertsAsRead();
 
   // Quick stats
   const totalMeds = medicines.length;
   const expiringCount = medicines.filter((m) => {
-    const d = Math.ceil((new Date(m.expiryDate).getTime() - Date.now()) / 86400000);
-    return d > 0 && d <= 30;
+    const d = daysUntilExpiry(m.expiryDate);
+    return d >= 0 && d <= 30;
   }).length;
   const lowStockCount = medicines.filter(
     (m) => m.currentQuantity / m.totalQuantity <= 0.2
